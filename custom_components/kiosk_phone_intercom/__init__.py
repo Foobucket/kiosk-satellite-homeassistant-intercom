@@ -1,5 +1,6 @@
 """Experimental kiosk intercom bridge for one authorized HA user."""
 from contextlib import suppress
+import asyncio
 import ipaddress
 import logging
 from pathlib import Path
@@ -21,6 +22,7 @@ from .discovery import KioskDiscovery, safe_admin_origin
 from .mdns import Announcer, announcement
 from .network import async_available_networks
 from .notifications import mobile_notify_target
+from .notification_settings import notification_data
 
 _LOGGER = logging.getLogger(__name__)
 MANAGEMENT_PATH = 'kiosk-phone-intercom-manage'
@@ -111,23 +113,35 @@ async def async_setup_entry(hass, entry):
                 except Exception:
                     _LOGGER.exception('Could not deliver intercom event')
 
-    async def notify(call):
+    notification_lock = asyncio.Lock()
+
+    def notification_service():
         if 'notify_entity' in d:
             target = mobile_notify_target(hass, d['notify_entity'])
             if not target:
                 raise HomeAssistantError('The selected Companion app notification entity or action is unavailable')
-            service = target[1]
-        else:
-            service = d['notify_service']  # Existing configurations retain their original action.
-        await hass.services.async_call('notify', service, {
-            'title': 'Intercom call', 'message': f'{call.name} is calling',
-            'data': {'tag': f'kiosk-phone-intercom-{entry.entry_id}', 'clickAction': d.get('dashboard_path', '/lovelace/intercom'),
-                     'actions': [{'action': 'URI', 'title': 'Open', 'uri': d.get('dashboard_path', '/lovelace/intercom')},
-                                 {'action': call.action, 'title': 'Decline', 'authenticationRequired': True}]}
-        }, blocking=True)
+            return target[1]
+        return d['notify_service']  # Existing configurations retain their original action.
+
+    async def notify(call):
+        async with notification_lock:
+            if bridge.call is not call:
+                return
+            await hass.services.async_call('notify', notification_service(), {
+                'title': 'Intercom call', 'message': f'{call.name} is calling',
+                'data': notification_data(entry, call),
+            }, blocking=True)
+
+    async def clear_notification(call):
+        async with notification_lock:
+            await hass.services.async_call('notify', notification_service(), {
+                'message': 'clear_notification',
+                'data': {'tag': notification_data(entry, call)['tag']},
+            }, blocking=True)
 
     bridge = Bridge(d['key'], local_ip, d['port'], virtual_id,
-                    d['display_name'], publish, notify, management_url=lambda: management_target(hass, entry, local_ip))
+                    d['display_name'], publish, notify, management_url=lambda: management_target(hass, entry, local_ip),
+                    call_ended=clear_notification)
     try:
         await bridge.start()
         packet = announcement(virtual_id, d['display_name'], local_ip, d['port'])
@@ -159,10 +173,13 @@ async def async_setup_entry(hass, entry):
     remove_listener = hass.bus.async_listen('mobile_app_notification_action', on_notification)
     hass.data[DOMAIN].setdefault('entries', {})[entry.entry_id] = {'bridge': bridge, 'subscribers': subscribers, 'entry': entry,
                                     'announcer': announcer, 'discovery': discovery, 'remove_listener': remove_listener}
+    await hass.config_entries.async_forward_entry_setups(entry, ['text', 'switch'])
     return True
 
 
 async def async_unload_entry(hass, entry):
+    if not await hass.config_entries.async_unload_platforms(entry, ['text', 'switch']):
+        return False
     active = hass.data[DOMAIN].get('entries', {}).pop(entry.entry_id, None)
     if active:
         active['remove_listener']()

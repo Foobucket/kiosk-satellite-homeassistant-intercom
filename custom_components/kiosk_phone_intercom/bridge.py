@@ -56,7 +56,7 @@ class Call:
 
 
 class Bridge:
-    def __init__(self, key, local_ip, port, virtual_id, display_name, publish, notify, management_url=None):
+    def __init__(self, key, local_ip, port, virtual_id, display_name, publish, notify, management_url=None, call_ended=None):
         self.key = key
         self.local_ip = str(ipaddress.IPv4Address(local_ip))
         self.port = port
@@ -64,6 +64,7 @@ class Bridge:
         self.display_name = display_name
         self.publish = publish
         self.notify = notify
+        self.call_ended = call_ended
         self.management_url = management_url
         self.verifier = TokenVerifier(key)
         self.call = None
@@ -178,6 +179,12 @@ class Bridge:
             await self.notify(c)
         except Exception:
             _LOGGER.exception('Failed to send incoming call notification')
+
+    async def _clear_notification_safely(self, c):
+        try:
+            await self.call_ended(c)
+        except Exception:
+            _LOGGER.exception('Failed to clear incoming call notification')
 
     async def _expire(self, c, seconds, action):
         try:
@@ -313,6 +320,8 @@ class Bridge:
             if c.timer and c.timer is not asyncio.current_task():
                 c.timer.cancel()
             self._publish_state()
+        if self.call_ended and not c.outgoing:
+            asyncio.create_task(self._clear_notification_safely(c))
         if notify_peer:
             await self._send_signal(c, action or ('cancel' if c.outgoing and c.state == 'calling' else
                                                    'decline' if c.state == 'ringing' else 'hangup'))

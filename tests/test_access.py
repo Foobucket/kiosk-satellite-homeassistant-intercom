@@ -81,6 +81,7 @@ async def test_multiple_phones_route_independently_and_enforce_authorization(env
 async def test_unloading_one_entry_keeps_the_other(env):
     from custom_components.kiosk_phone_intercom import async_unload_entry
     hass, _, first = env
+    hass.config_entries = SimpleNamespace(async_unload_platforms=AsyncMock(return_value=True))
     for key in ('announcer', 'discovery', 'bridge'):
         first[key] = SimpleNamespace(stop=AsyncMock())
     first['remove_listener'] = lambda: None
