@@ -1,0 +1,91 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { JSDOM } = require('jsdom');
+
+(async () => {
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', {url:'https://ha.example/',runScripts:'outside-only'});
+  const w = dom.window;
+  Object.defineProperty(w, 'isSecureContext', {value:true});
+  let stopped = false, captured, delivered, stoppedContext = false;
+  const track = {stop: () => {stopped = true;}};
+  Object.defineProperty(w.navigator, 'mediaDevices', {value:{getUserMedia: async () => ({getTracks:()=>[track]})}});
+  class FakeAudioContext {
+    constructor(){this.sampleRate=48000;this.currentTime=10;this.destination={};}
+    resume(){return Promise.resolve();} close(){stoppedContext=true;return Promise.resolve();}
+    createMediaStreamSource(){return {connect(){},disconnect(){}};}
+    createScriptProcessor(){captured={connect(){},disconnect(){}};return captured;}
+    createGain(){return {gain:{value:1},connect(){},disconnect(){}};}
+    createBuffer(channels,n,rate){return {duration:n/rate,getChannelData:()=>new Float32Array(n)};}
+    createBufferSource(){return {connect(){},start(t){delivered=t;}};}
+  }
+  w.AudioContext = FakeAudioContext;
+  w.eval(fs.readFileSync('custom_components/kiosk_phone_intercom/frontend/card.js','utf8'));
+  let onEvent; const messages=[];
+  const hass = {
+    connection:{subscribeMessage: async (cb) => {onEvent=cb; return ()=>{};}},
+    callWS: async msg => {messages.push(msg);}
+  };
+  const card=w.document.createElement('kiosk-phone-intercom-card');
+  w.document.body.appendChild(card); card.hass=hass;
+  await new Promise(r=>setTimeout(r,0));
+  onEvent({type:'state',state:'ringing',caller:'Kitchen'});
+  assert.match(card.shadowRoot.textContent,/Kitchen is calling/);
+  await card._answer();
+  assert.equal(messages[0].action,'answer');
+  onEvent({type:'state',state:'in_call',caller:'Kitchen',call_id:'call1'});
+  const audioEvent = {inputBuffer:{getChannelData:()=>new Float32Array(4096).fill(.5)}};
+  captured.onaudioprocess(audioEvent);
+  await new Promise(r=>setTimeout(r,0));
+  assert.equal(messages.filter(x=>x.type==='kiosk_phone_intercom/audio').length, 0, 'PTT starts muted');
+  const ptt=card.shadowRoot.querySelector('button.ptt');
+  assert(ptt && /Hold to talk/.test(ptt.textContent));
+  ptt.dispatchEvent(new w.MouseEvent('pointerdown',{button:0,bubbles:true,cancelable:true}));
+  await new Promise(r=>setTimeout(r,0));
+  onEvent({type:'state',state:'in_call',caller:'Kitchen',call_id:'call1',kiosks:[{id:'k',name:'Kitchen',status:'ready'}]});
+  assert.equal(card.shadowRoot.querySelector('button.ptt'),ptt, 'discovery update must not replace a held button');
+  assert.equal(card._talking,true);
+  captured.onaudioprocess(audioEvent);
+  await new Promise(r=>setTimeout(r,0));
+  let packet=messages.find(x=>x.type==='kiosk_phone_intercom/audio');
+  assert(packet); const bytes=Buffer.from(packet.pcm,'base64');
+  assert.equal(bytes.readInt16LE(0),16383); assert(bytes.length > 2700 && bytes.length < 2800);
+  ptt.dispatchEvent(new w.MouseEvent('pointerup',{button:0,bubbles:true,cancelable:true}));
+  captured.onaudioprocess(audioEvent);
+  await new Promise(r=>setTimeout(r,0));
+  assert.equal(messages.filter(x=>x.type==='kiosk_phone_intercom/audio').length, 1, 'release stops sending');
+  assert.deepEqual(messages.filter(x=>x.type==='kiosk_phone_intercom/talk').map(x=>x.on), [true,false]);
+  ptt.dispatchEvent(new w.KeyboardEvent('keydown',{key:' ',bubbles:true,cancelable:true}));
+  assert.equal(card._talking,true);
+  ptt.dispatchEvent(new w.KeyboardEvent('keyup',{key:' ',bubbles:true,cancelable:true}));
+  assert.equal(card._talking,false);
+  ptt.dispatchEvent(new w.MouseEvent('pointerdown',{button:0,bubbles:true,cancelable:true}));
+  ptt.dispatchEvent(new w.Event('pointercancel',{bubbles:true}));
+  assert.equal(card._talking,false, 'pointer cancellation releases PTT');
+  const switchButton=[...card.shadowRoot.querySelectorAll('button')].find(b=>b.textContent==='Switch to hands-free');
+  switchButton.click();
+  assert.equal(card._talking,true);
+  await new Promise(r=>setTimeout(r,0));
+  captured.onaudioprocess(audioEvent);
+  await new Promise(r=>setTimeout(r,0));
+  assert.equal(messages.filter(x=>x.type==='kiosk_phone_intercom/audio').length, 2, 'hands-free sends without holding');
+  onEvent({type:'audio',pcm:Buffer.from([0,0,0,0]).toString('base64')});
+  assert(delivered >= 10);
+  onEvent({type:'state',state:'idle',caller:''});
+  assert(stopped && stoppedContext);
+  onEvent({type:'state',state:'idle',caller:'',kiosks:[
+    {id:'kitchen',name:'Kitchen',status:'ready'}, {id:'office',name:'Office',status:'key'}]});
+  assert.match(card.shadowRoot.textContent,/Kitchen/);
+  const rows = card.shadowRoot.querySelectorAll('.kiosk');
+  assert.equal(rows.length,2);
+  assert.equal(rows[0].querySelector('button').disabled,false);
+  assert.equal(rows[1].querySelector('button').disabled,true);
+  await card._startCall('kitchen');
+  assert(messages.some(x=>x.type==='kiosk_phone_intercom/call' && x.kiosk_id==='kitchen'));
+  onEvent({type:'state',state:'calling',caller:'Kitchen',call_id:'outgoing'});
+  assert.match(card.shadowRoot.textContent,/Calling Kitchen/);
+  assert([...card.shadowRoot.querySelectorAll('button')].some(b=>b.textContent==='Cancel'));
+  onEvent({type:'state',state:'idle',caller:'',reason:'Call declined'});
+  assert.match(card.shadowRoot.textContent,/Call declined/);
+  dom.window.close();
+  console.log('Card simulation passed: roster, outgoing call, PTT hold/release/cancel/keyboard, hands-free and cleanup');
+})().catch(e=>{console.error(e);process.exitCode=1;});

@@ -1,0 +1,215 @@
+"""Network tests with an actual HTTP/WebSocket mock kiosk on loopback."""
+import asyncio
+import base64
+import json
+import secrets
+import socket
+import struct
+import pytest
+from aiohttp import ClientSession, web
+from custom_components.kiosk_phone_intercom.auth import TokenVerifier, issue
+from custom_components.kiosk_phone_intercom.bridge import Bridge
+from custom_components.kiosk_phone_intercom.mdns import announcement
+
+KEY = 'test-key-not-a-real-secret'
+KIOSK = 'kiosk123'
+VIRTUAL = 'phone-test'
+
+
+def token(call, sender=KIOSK, key=KEY):
+    return issue(key, call, sender, secrets.token_urlsafe(8))
+
+
+@pytest.fixture
+async def setup_peer():
+    signals, events, notifications = [], [], []
+    verifier = TokenVerifier(KEY)
+    async def signal(request):
+        bearer = request.headers.get('Authorization', '')
+        if not bearer.startswith('Bearer ') or not verifier.verify(bearer[7:], request.match_info['call'], VIRTUAL):
+            raise web.HTTPForbidden()
+        signals.append((await request.json(), bearer))
+        return web.json_response({'ok': True})
+    app = web.Application()
+    app.router.add_post('/api/intercom/call/{call}', signal)
+    runner = web.AppRunner(app); await runner.setup()
+    site = web.TCPSite(runner, '127.0.0.1', 0); await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    async def notify(c): notifications.append(c.call_id)
+    bridge = Bridge(KEY, '127.0.0.1', 0, VIRTUAL, 'Phone',
+                    lambda event, owner: events.append((event, owner)), notify)
+    await bridge.start()
+    bridge_port = bridge.runner.sites.copy().pop()._server.sockets[0].getsockname()[1]
+    client = ClientSession()
+    yield bridge, f'http://127.0.0.1:{bridge_port}', port, signals, events, notifications, client
+    await client.close(); await bridge.stop(); await runner.cleanup()
+
+
+async def invite(client, base, port, call='call1', sender=KIOSK, key=KEY, tok=None):
+    return await client.post(base + '/api/intercom/call', json={
+        'call':call,'kind':'call','from':{'id':sender,'name':'Kitchen','port':port}},
+        headers={'Authorization':'Bearer ' + (tok or token(call, sender, key))})
+
+
+async def test_ring_answer_duplex_hangup(setup_peer):
+    bridge, base, port, signals, events, notifications, client = setup_peer
+    res = await invite(client, base, port)
+    assert res.status == 200 and (await res.json())['status'] == 'ringing'
+    await asyncio.sleep(0)
+    assert notifications == ['call1']
+    owner = object()
+    await bridge.answer(owner)
+    assert signals[0][0] == {'action':'answer'}
+    async with client.ws_connect(base.replace('http:', 'ws:') + '/api/intercom/audio/call1', params={'token':token('call1')}) as ws:
+        assert (await ws.receive_json()) == {'type':'talk','on':False}
+        assert bridge.snapshot()['state'] == 'in_call'
+        kiosk_pcm = b'\x01\x00\xff\x7f'
+        await ws.send_bytes(kiosk_pcm)
+        for _ in range(100):
+            if any(e[0]['type'] == 'audio' for e in events): break
+            await asyncio.sleep(.001)
+        packet, recipient = [e for e in events if e[0]['type'] == 'audio'][0]
+        assert recipient is owner and base64.b64decode(packet['pcm']) == kiosk_pcm
+        with pytest.raises(ValueError): await bridge.send_pcm(object(), base64.b64encode(kiosk_pcm).decode())
+        await bridge.set_talk(owner, True)
+        assert (await ws.receive_json()) == {'type':'talk', 'on':True}
+        await bridge.send_pcm(owner, base64.b64encode(kiosk_pcm).decode())
+        assert (await ws.receive()).data == kiosk_pcm
+        await bridge.end(owner=owner)
+        assert signals[-1][0] == {'action':'hangup'}
+    assert bridge.snapshot()['state'] == 'idle'
+
+
+async def test_wrong_key_replay_busy_and_cancel(setup_peer):
+    bridge, base, port, signals, events, notifications, client = setup_peer
+    assert (await invite(client, base, port, key='wrong')).status == 403
+    first = token('call1')
+    assert (await invite(client, base, port, tok=first)).status == 200
+    assert (await invite(client, base, port, tok=first)).status == 403
+    busy = await invite(client, base, port, call='call2')
+    assert (await busy.json())['status'] == 'busy'
+    cancel = await client.post(base+'/api/intercom/call/call1', json={'action':'cancel'},
+                               headers={'Authorization':'Bearer '+token('call1')})
+    assert cancel.status == 200 and bridge.call is None
+    assert (await invite(client, base, port, tok=first)).status == 403
+
+
+async def test_decline_and_invalid_audio(setup_peer):
+    bridge, base, port, signals, _, _, client = setup_peer
+    await invite(client, base, port)
+    await bridge.end()
+    assert signals[-1][0] == {'action':'decline'}
+    assert bridge.call is None
+    with pytest.raises(ValueError): await bridge.send_pcm(object(), 'not-base64')
+
+
+async def test_bad_sender_and_odd_input(setup_peer):
+    bridge, base, port, signals, events, _, client = setup_peer
+    assert (await invite(client, base, port, sender='bad/kiosk')).status == 400
+    await invite(client, base, port)
+    owner = object(); await bridge.answer(owner)
+    async with client.ws_connect(base.replace('http:', 'ws:')+'/api/intercom/audio/call1', params={'token':token('call1')}) as ws:
+        await ws.receive_json()
+        with pytest.raises(ValueError): await bridge.send_pcm(owner, base64.b64encode(b'x').decode())
+        await ws.send_bytes(b'x')
+        await asyncio.sleep(.01)
+        assert not [e for e in events if e[0]['type'] == 'audio']
+
+
+def test_discovery_packet_contains_records():
+    packet = announcement('phone-test', 'My phone', '192.0.2.1', 8767)
+    assert struct.unpack('!HHHHHH', packet[:12]) == (0, 0x8400, 0, 5, 0, 0)
+    assert b'_kiosk-satellite' in packet and b'id=phone-test' in packet and socket.inet_aton('192.0.2.1') in packet
+    assert announcement('phone-test', 'My phone', '192.0.2.1', 8767, 0) != packet
+
+
+async def test_missed_call_signals_and_releases_state(setup_peer):
+    bridge, base, port, signals, _, _, client = setup_peer
+    await invite(client, base, port)
+    c = bridge.call
+    await bridge._expire(c, .001, 'missed')
+    assert bridge.call is None
+    assert signals[-1][0] == {'action': 'missed'}
+
+
+async def test_stale_cleanup_cannot_end_a_new_call(setup_peer):
+    bridge, base, port, signals, _, _, client = setup_peer
+    await invite(client, base, port, call='first')
+    old = bridge.call
+    await bridge.end(notify_peer=False)
+    await invite(client, base, port, call='second')
+    await bridge.end(expected=old)
+    assert bridge.call.call_id == 'second'
+
+
+async def test_any_valid_kiosk_can_call_but_bad_key_cannot(setup_peer):
+    bridge, base, port, signals, _, _, client = setup_peer
+    response = await invite(client, base, port, call='another', sender='living-room')
+    assert response.status == 200 and (await response.json())['status'] == 'ringing'
+    assert bridge.call.caller_id == 'living-room'
+    assert bridge.call.address == '127.0.0.1'
+    await bridge.end(notify_peer=False)
+    assert (await invite(client, base, port, sender='other-kiosk', key='wrong')).status == 403
+
+
+async def test_talk_state_is_sent_only_by_call_owner(setup_peer):
+    bridge, base, port, _, _, _, client = setup_peer
+    await invite(client, base, port)
+    owner = object(); await bridge.answer(owner)
+    async with client.ws_connect(base.replace('http:', 'ws:')+'/api/intercom/audio/call1', params={'token':token('call1')}) as ws:
+        assert (await ws.receive_json()) == {'type':'talk', 'on':False}
+        with pytest.raises(ValueError):
+            await bridge.set_talk(object(), True)
+        await bridge.set_talk(owner, True)
+        assert (await ws.receive_json()) == {'type':'talk', 'on':True}
+        await bridge.set_talk(owner, False)
+        assert (await ws.receive_json()) == {'type':'talk', 'on':False}
+
+
+async def test_audio_is_dropped_when_talk_is_released(setup_peer):
+    bridge, base, port, _, _, _, client = setup_peer
+    await invite(client, base, port)
+    owner = object(); await bridge.answer(owner)
+    pcm = b'\x01\x00\x02\x00'
+    encoded = base64.b64encode(pcm).decode()
+    async with client.ws_connect(base.replace('http:', 'ws:')+'/api/intercom/audio/call1', params={'token':token('call1')}) as ws:
+        await ws.receive_json()
+        await bridge.send_pcm(owner, encoded)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(ws.receive(), .03)
+        await bridge.set_talk(owner, True)
+        assert (await ws.receive_json())['on'] is True
+        await bridge.send_pcm(owner, encoded)
+        assert (await ws.receive()).data == pcm
+        await bridge.set_talk(owner, False)
+        assert (await ws.receive_json())['on'] is False
+        await bridge.send_pcm(owner, encoded)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(ws.receive(), .03)
+
+
+async def test_live_call_rejects_signaling_from_another_ip(setup_peer):
+    from types import SimpleNamespace
+    bridge, base, port, _, _, _, client = setup_peer
+    await invite(client, base, port)
+    async def json_body(): return {'action':'hangup'}
+    request = SimpleNamespace(remote='192.168.1.22', match_info={'call_id':'call1'},
+                              json=json_body, headers={'Authorization':'Bearer '+token('call1')})
+    with pytest.raises(web.HTTPForbidden):
+        await bridge.signal(request)
+    assert bridge.call is not None
+
+
+async def test_management_landing_redirects_without_leaking_secrets(setup_peer):
+    bridge, base, _, _, _, _, client = setup_peer
+    bridge.management_url = lambda: 'https://home.local/kiosk-phone-intercom-manage'
+    response = await client.get(base+'/#intercom', allow_redirects=False)
+    assert response.status == 302
+    assert response.headers['Location'] == 'https://home.local/kiosk-phone-intercom-manage#virtual-kiosk'
+    assert response.headers['Cache-Control'] == 'no-store'
+    assert KEY not in await response.text()
+    assert 'key' not in response.headers['Location']
+    bridge.management_url = lambda: None
+    response = await client.get(base+'/', allow_redirects=False)
+    assert response.status == 503
+    assert KEY not in await response.text()

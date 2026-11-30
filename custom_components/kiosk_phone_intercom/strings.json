@@ -1,0 +1,27 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Kiosk Phone Intercom",
+        "description": "Select the Home Assistant user, enter the shared intercom key and the Home Assistant LAN address. Kiosks sharing the key can discover the phone. The kiosk LAN connection is unencrypted; see README.",
+        "data": {
+          "local_ip": "Home Assistant LAN IPv4 address",
+          "key": "Shared intercom key",
+          "notify_service": "Phone notify service (mobile_app_...)",
+          "port": "LAN listener port",
+          "display_name": "Name shown on kiosk",
+          "user_id": "Authorized Home Assistant user"
+        }
+      }
+    },
+    "error": {
+      "invalid_ip": "Enter a valid IPv4 address for Home Assistant.",
+      "invalid_notify": "Enter a mobile_app_ notification service name without notify.",
+      "invalid_key": "Enter the shared key.",
+      "invalid_user": "Choose an active Home Assistant user."
+    },
+    "abort": {
+      "single_instance_allowed": "This prototype supports one configured kiosk."
+    }
+  }
+}

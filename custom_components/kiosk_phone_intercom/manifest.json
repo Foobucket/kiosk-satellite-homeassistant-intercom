@@ -1,0 +1,17 @@
+{
+  "domain": "kiosk_phone_intercom",
+  "name": "Kiosk Phone Intercom (experimental)",
+  "version": "0.6.0",
+  "config_flow": true,
+  "documentation": "https://github.com/jxlarrea/kiosk-satellite/blob/main/docs/intercom.md",
+  "codeowners": [],
+  "iot_class": "local_push",
+  "dependencies": [
+    "http",
+    "websocket_api",
+    "lovelace",
+    "persistent_notification",
+    "zeroconf",
+    "panel_custom"
+  ]
+}

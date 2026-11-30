@@ -1,0 +1,284 @@
+"""Optional full HA 2026.11 smoke test, with local mock peer and real HA WebSocket.
+
+Run from repository root with Home Assistant and aiohttp installed in an isolated venv.
+"""
+import asyncio
+import base64
+import logging
+from pathlib import Path
+import secrets
+import socket
+import tempfile
+
+from aiohttp import ClientSession, web, WSMsgType
+from homeassistant import bootstrap, loader
+from homeassistant.core import HomeAssistant
+from homeassistant.auth.const import GROUP_ID_ADMIN
+from homeassistant.components.zeroconf.const import DATA_INSTANCE
+from homeassistant.components.zeroconf.models import HaAsyncZeroconf, HaZeroconf
+from zeroconf import IPVersion
+from homeassistant.setup import async_setup_component
+from custom_components.kiosk_phone_intercom.auth import TokenVerifier, issue, fingerprint
+from custom_components.kiosk_phone_intercom.mdns import Announcer, announcement
+
+KEY = 'test-key-not-a-real-secret'
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+async def next_matching(ws, predicate):
+    for _ in range(20):
+        msg = await asyncio.wait_for(ws.receive_json(), 5)
+        if predicate(msg): return msg
+    raise AssertionError('expected websocket message not seen')
+
+
+async def main():
+    logging.basicConfig(level=logging.ERROR)
+    with tempfile.TemporaryDirectory(prefix='kiosk-ha-test-') as tmp:
+        cfg = Path(tmp)
+        (cfg/'custom_components').mkdir()
+        (cfg/'custom_components'/'kiosk_phone_intercom').symlink_to(Path('custom_components/kiosk_phone_intercom').resolve(), target_is_directory=True)
+        hass = HomeAssistant(str(cfg))
+        loader.async_setup(hass)
+        # Keep HA's shared discovery instance off the surrounding network.
+        test_zc = HaAsyncZeroconf(zc=HaZeroconf(interfaces=['127.0.0.1'], ip_version=IPVersion.V4Only))
+        hass.data[DATA_INSTANCE] = test_zc
+        ha_port, bridge_port = free_port(), free_port()
+        ha = await bootstrap.async_from_config_dict({'homeassistant':{}, 'http':{'server_host':'127.0.0.1','server_port':ha_port}}, hass)
+        assert ha is not None
+        hass.config.internal_url = f'http://127.0.0.1:{ha_port}'
+        assert await async_setup_component(hass, 'kiosk_phone_intercom', {})
+        assert await async_setup_component(hass, 'config', {})
+        user = await hass.auth.async_create_user('Test user', group_ids=[GROUP_ID_ADMIN])
+        await hass.async_start()
+        refresh = await hass.auth.async_create_refresh_token(user, client_id='http://localhost/')
+        access = hass.auth.async_create_access_token(refresh)
+        info = {'local_ip':'127.0.0.1', 'key':KEY,
+                'notify_service':'mobile_app_test', 'port':bridge_port,
+                'display_name':'Test Phone', 'user_id':user.id}
+        # The real UI uses this REST endpoint; its flow context does not include a user_id.
+        async with ClientSession(headers={'Authorization': 'Bearer '+access}) as admin:
+            # An unrelated existing dashboard must never be overwritten.
+            async with admin.ws_connect(f'http://127.0.0.1:{ha_port}/api/websocket') as admin_ws:
+                await admin_ws.receive_json()
+                await admin_ws.send_json({'type':'auth','access_token':access})
+                assert (await admin_ws.receive_json())['type'] == 'auth_ok'
+                await admin_ws.send_json({'id':101,'type':'lovelace/dashboards/create',
+                                          'url_path':'kiosk-phone-intercom','title':'Existing dashboard'})
+                assert (await next_matching(admin_ws,lambda x:x.get('id')==101))['success']
+                await admin_ws.send_json({'id':102,'type':'lovelace/config/save','url_path':'kiosk-phone-intercom',
+                                          'config':{'views':[{'title':'Existing view','cards':[]}]}})
+                assert (await next_matching(admin_ws,lambda x:x.get('id')==102))['success']
+            async with admin.post(f'http://127.0.0.1:{ha_port}/api/config/config_entries/flow',
+                                  json={'handler':'kiosk_phone_intercom'}) as response:
+                flow = await response.json()
+                assert response.status == 200 and flow['type'] == 'form', flow
+                names = {field['name'] for field in flow['data_schema']}
+                assert not names.intersection({'peer_ip','peer_id','dashboard_path'}), names
+                user_field = next(field for field in flow['data_schema'] if field['name']=='user_id')
+                assert user.id in str(user_field), user_field
+            async with admin.post(f'http://127.0.0.1:{ha_port}/api/config/config_entries/flow/{flow["flow_id"]}',
+                                  json=info) as response:
+                result = await response.json()
+                assert response.status == 200 and result['type'] == 'create_entry', result
+        await hass.async_block_till_done()
+        entry = hass.config_entries.async_entries('kiosk_phone_intercom')[0]
+        assert entry.data['user_id'] == user.id
+        assert entry.data['managed_dashboard'] == 'kiosk-phone-intercom-2', entry.data
+        assert entry.data['dashboard_path'] == '/' + entry.data['managed_dashboard'] + '/call'
+        from homeassistant.components.lovelace.const import LOVELACE_DATA
+        dashboard = hass.data[LOVELACE_DATA].dashboards[entry.data['managed_dashboard']]
+        dash_config = await dashboard.async_load(False)
+        assert dash_config['views'][0]['cards'][0]['type'] == 'custom:kiosk-phone-intercom-card'
+        existing = hass.data[LOVELACE_DATA].dashboards['kiosk-phone-intercom']
+        assert (await existing.async_load(False))['views'][0]['title'] == 'Existing view'
+        dash_config['views'][0]['title'] = 'User edited'
+        await dashboard.async_save(dash_config)
+        from custom_components.kiosk_phone_intercom.dashboard import ensure_dashboard
+        await ensure_dashboard(hass, entry)
+        assert (await dashboard.async_load(False))['views'][0]['title'] == 'User edited'
+        assert (await existing.async_load(False))['views'][0]['title'] == 'Existing view'
+        assert any(item.get('url') == '/kiosk_phone_intercom/card.js' for item in hass.data[LOVELACE_DATA].resources.async_items())
+        assert entry.state.value == 'loaded', entry.state
+        bridge = hass.data['kiosk_phone_intercom']['active']['bridge']
+        notifications = []
+        async def fake_notify(service): notifications.append(service.data)
+        hass.services.async_register('notify', 'mobile_app_test', fake_notify)
+        verifier = TokenVerifier(KEY)
+        signals = []
+        async def on_signal(request):
+            bearer = request.headers.get('Authorization', '')
+            if not bearer.startswith('Bearer ') or not verifier.verify(bearer[7:], request.match_info['call'], bridge.virtual_id):
+                raise web.HTTPForbidden()
+            signals.append(await request.json()); return web.json_response({'ok':True})
+        mock_data = {'port':0, 'invite':None, 'socket':None}
+        mock_frames = asyncio.Queue()
+        async def on_identity(request):
+            return web.json_response({'id':'kiosk123','name':'Kitchen','enabled':True,'key':fingerprint(KEY),
+                'dnd':False,'endpoint':{'port':mock_data['port'],'tls':False}})
+        async def on_invite(request):
+            body = await request.json()
+            bearer = request.headers.get('Authorization', '')
+            if not bearer.startswith('Bearer ') or not verifier.verify(bearer[7:], body['call'], bridge.virtual_id):
+                raise web.HTTPForbidden()
+            mock_data['invite'] = body
+            return web.json_response({'status':'ringing','video':False})
+        async def on_audio(request):
+            if not verifier.verify(request.query.get('token',''), request.match_info['call'], bridge.virtual_id):
+                raise web.HTTPForbidden()
+            ws=web.WebSocketResponse(); await ws.prepare(request); mock_data['socket']=ws
+            async for msg in ws:
+                if msg.type in (WSMsgType.TEXT, WSMsgType.BINARY): await mock_frames.put(msg.data)
+            return ws
+        mock = web.Application()
+        mock.router.add_get('/api/intercom/identity',on_identity)
+        mock.router.add_post('/api/intercom/call',on_invite)
+        mock.router.add_post('/api/intercom/call/{call}',on_signal)
+        mock.router.add_get('/api/intercom/audio/{call}',on_audio)
+        runner=web.AppRunner(mock); await runner.setup(); site=web.TCPSite(runner,'127.0.0.1',0); await site.start()
+        kiosk_port=site._server.sockets[0].getsockname()[1]
+        mock_data['port']=kiosk_port
+        packet=announcement('kiosk123','Kitchen','127.0.0.1',kiosk_port)
+        goodbye=announcement('kiosk123','Kitchen','127.0.0.1',kiosk_port,0)
+        kiosk_advertiser=Announcer('127.0.0.1',packet,goodbye)
+        await kiosk_advertiser.start()
+        try:
+            async with ClientSession() as session:
+                # The virtual LAN endpoint redirects to an HA-authenticated panel;
+                # its response contains neither the key nor management data.
+                async with session.get(f'http://127.0.0.1:{bridge_port}/#intercom', allow_redirects=False) as landing:
+                    assert landing.status == 302
+                    assert landing.headers['Location'] == f'http://127.0.0.1:{ha_port}/kiosk-phone-intercom-manage#virtual-kiosk'
+                    assert KEY not in await landing.text()
+                async with session.get(f'http://127.0.0.1:{ha_port}/kiosk-phone-intercom-manage') as page:
+                    assert page.status == 200
+                async with session.get(f'http://127.0.0.1:{ha_port}/kiosk_phone_intercom/management.js') as script:
+                    assert script.status == 200 and 'kiosk-phone-management' in await script.text()
+                for asset in ('kiosk-satellite-app.css', 'kiosk-satellite-mark.svg', 'google-sans-latin.woff2'):
+                    async with session.get(f'http://127.0.0.1:{ha_port}/kiosk_phone_intercom/vendor/{asset}') as response:
+                        assert response.status == 200 and len(await response.read()) > 100
+                for _ in range(100):
+                    peer=bridge.discovery.peers.get('kiosk123')
+                    if peer and peer.status=='ready': break
+                    await asyncio.sleep(.05)
+                assert bridge.discovery.peers['kiosk123'].status=='ready'
+                async with session.ws_connect(f'http://127.0.0.1:{ha_port}/api/websocket') as management:
+                    assert (await management.receive_json())['type']=='auth_required'
+                    await management.send_json({'type':'auth','access_token':access})
+                    assert (await management.receive_json())['type']=='auth_ok'
+                    await management.send_json({'id':1,'type':'kiosk_phone_intercom/management'})
+                    result=await next_matching(management,lambda x:x.get('id')==1)
+                    assert result['success'], result
+                    assert result['result']['name'] == 'Test Phone'
+                    assert result['result']['kiosks'][0]['origin'] == f'http://127.0.0.1:{kiosk_port}'
+                other=await hass.auth.async_create_user('Other user')
+                other_refresh=await hass.auth.async_create_refresh_token(other,client_id='http://localhost/')
+                other_token=hass.auth.async_create_access_token(other_refresh)
+                async with session.ws_connect(f'http://127.0.0.1:{ha_port}/api/websocket') as denied:
+                    await denied.receive_json(); await denied.send_json({'type':'auth','access_token':other_token})
+                    assert (await denied.receive_json())['type']=='auth_ok'
+                    await denied.send_json({'id':1,'type':'kiosk_phone_intercom/management'})
+                    result=await next_matching(denied,lambda x:x.get('id')==1)
+                    assert not result['success'] and result['error']['code']=='unauthorized'
+                async with session.ws_connect(f'http://127.0.0.1:{ha_port}/api/websocket') as phone:
+                    assert (await phone.receive_json())['type']=='auth_required'
+                    await phone.send_json({'type':'auth','access_token':access})
+                    assert (await phone.receive_json())['type']=='auth_ok'
+                    await phone.send_json({'id':1,'type':'kiosk_phone_intercom/subscribe'})
+                    assert (await next_matching(phone,lambda x:x.get('id')==1 and x.get('type')=='result'))['success']
+                    await next_matching(phone,lambda x:x.get('event',{}).get('state')=='idle')
+                    t=lambda: issue(KEY, 'call1', 'kiosk123', secrets.token_urlsafe(9))
+                    res=await session.post(f'http://127.0.0.1:{bridge_port}/api/intercom/call',
+                        json={'call':'call1','kind':'call','from':{'id':'kiosk123','name':'Kitchen','port':kiosk_port}},
+                        headers={'Authorization':'Bearer '+t()})
+                    assert (await res.json())['status']=='ringing'
+                    await next_matching(phone,lambda x:x.get('event',{}).get('state')=='ringing')
+                    await phone.send_json({'id':2,'type':'kiosk_phone_intercom/action','action':'answer'})
+                    assert (await next_matching(phone,lambda x:x.get('id')==2 and x.get('type')=='result'))['success']
+                    assert signals[-1]['action']=='answer'
+                    async with session.ws_connect(f'http://127.0.0.1:{bridge_port}/api/intercom/audio/call1',params={'token':t()}) as kiosk:
+                        await kiosk.receive_json()
+                        await next_matching(phone,lambda x:x.get('event',{}).get('state')=='in_call')
+                        pcm=b'\x00\x01\x02\x03'
+                        await kiosk.send_bytes(pcm)
+                        msg=await next_matching(phone,lambda x:x.get('event',{}).get('type')=='audio')
+                        assert base64.b64decode(msg['event']['pcm'])==pcm
+                        await phone.send_json({'id':3,'type':'kiosk_phone_intercom/talk','on':True})
+                        assert (await kiosk.receive_json()) == {'type':'talk','on':True}
+                        assert (await next_matching(phone,lambda x:x.get('id')==3 and x.get('type')=='result'))['success']
+                        await phone.send_json({'id':4,'type':'kiosk_phone_intercom/audio','pcm':base64.b64encode(pcm).decode()})
+                        result = await next_matching(phone,lambda x:x.get('id')==4 and x.get('type')=='result')
+                        assert result['success'], result
+                        assert (await asyncio.wait_for(kiosk.receive(), 5)).data==pcm
+                        await phone.send_json({'id':5,'type':'kiosk_phone_intercom/action','action':'hangup'})
+                        assert (await next_matching(phone,lambda x:x.get('id')==5 and x.get('type')=='result'))['success']
+                    assert signals[-1]['action']=='hangup'
+                    assert notifications and notifications[0]['data']['actions'][0]['action']=='URI'
+                    assert notifications[0]['data']['actions'][0]['uri'] == entry.data['dashboard_path']
+                    # Discover the kiosk from a real mDNS packet and place a call
+                    # through the same authenticated HA WebSocket as the card.
+                    for _ in range(100):
+                        peer=bridge.discovery.peers.get('kiosk123')
+                        if peer and peer.status=='ready': break
+                        await asyncio.sleep(.05)
+                    assert bridge.discovery.peers['kiosk123'].status=='ready'
+                    await phone.send_json({'id':6,'type':'kiosk_phone_intercom/call','kiosk_id':'kiosk123'})
+                    result=await next_matching(phone,lambda x:x.get('id')==6 and x.get('type')=='result')
+                    assert result['success'], result
+                    call_id=mock_data['invite']['call']
+                    signed=issue(KEY,call_id,'kiosk123',secrets.token_urlsafe(9))
+                    reply=await session.post(f'http://127.0.0.1:{bridge_port}/api/intercom/call/{call_id}',
+                                              json={'action':'answer'},headers={'Authorization':'Bearer '+signed})
+                    assert reply.status == 200
+                    assert '"on": false' in await asyncio.wait_for(mock_frames.get(),5)
+                    await next_matching(phone,lambda x:x.get('event',{}).get('state')=='in_call')
+                    await mock_data['socket'].send_bytes(pcm)
+                    received=await next_matching(phone,lambda x:x.get('event',{}).get('type')=='audio')
+                    assert base64.b64decode(received['event']['pcm']) == pcm
+                    await phone.send_json({'id':7,'type':'kiosk_phone_intercom/talk','on':True,'segment':101})
+                    assert '"on": true' in await asyncio.wait_for(mock_frames.get(),5)
+                    assert (await next_matching(phone,lambda x:x.get('id')==7 and x.get('type')=='result'))['success']
+                    packets = [b'\x01\x00', b'\x02\x00', b'\x03\x00']
+                    for ident, chunk in zip((8,9,10), packets):
+                        await phone.send_json({'id':ident,'type':'kiosk_phone_intercom/audio',
+                                               'pcm':base64.b64encode(chunk).decode(),'segment':101})
+                    assert [await asyncio.wait_for(mock_frames.get(),5) for _ in packets] == packets
+                    pending = {8,9,10}
+                    while pending:
+                        msg = await next_matching(phone, lambda x: x.get('id') in pending and x.get('type')=='result')
+                        assert msg['success'], msg
+                        pending.remove(msg['id'])
+                    await phone.send_json({'id':11,'type':'kiosk_phone_intercom/action','action':'hangup'})
+                    assert (await next_matching(phone,lambda x:x.get('id')==11 and x.get('type')=='result'))['success']
+            # Simulate a 0.2 upgrade with a previously generated, edited dashboard.
+            saved_data = dict(entry.data)
+            assert await hass.config_entries.async_unload(entry.entry_id)
+            assert await hass.config_entries.async_setup(entry.entry_id)
+            assert dict(entry.data) == saved_data
+            assert (await dashboard.async_load(False))['views'][0]['title'] == 'User edited'
+            # Simulate updating a 0.1.x entry in place. Existing peer fields are
+            # tolerated; credentials are retained and a new dashboard is created.
+            legacy = dict(entry.data)
+            legacy.pop('managed_dashboard')
+            legacy.update({'peer_ip':'192.168.1.12', 'peer_id':'old-kiosk', 'dashboard_path':'/lovelace/old'})
+            assert await hass.config_entries.async_unload(entry.entry_id)
+            hass.config_entries.async_update_entry(entry, data=legacy)
+            assert await hass.config_entries.async_setup(entry.entry_id)
+            assert entry.data['key'] == KEY and entry.data['user_id'] == user.id
+            assert entry.data['managed_dashboard'] == 'kiosk-phone-intercom-3'
+            assert (await existing.async_load(False))['views'][0]['title'] == 'Existing view'
+            assert (await dashboard.async_load(False))['views'][0]['title'] == 'User edited'
+            print('PASS: REST setup, auto dashboard/resource, existing dashboard preservation, legacy upgrade, HA WebSocket, mock notification, mDNS discovery, LAN-to-panel redirect, management assets and authenticated switcher, calls and pipelined audio')
+        finally:
+            await hass.config_entries.async_unload(entry.entry_id)
+            await kiosk_advertiser.stop()
+            await runner.cleanup()
+            await hass.async_stop(force=True)
+            await test_zc.ha_async_close()
+
+asyncio.run(main())

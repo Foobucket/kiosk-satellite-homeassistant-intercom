@@ -1,0 +1,395 @@
+"""LAN-side kiosk protocol and one call state. Independent of HA for testing."""
+import asyncio
+import base64
+import ipaddress
+import json
+import logging
+import re
+import secrets
+import time
+from dataclasses import dataclass, field
+
+from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType, web
+from .auth import TokenVerifier, fingerprint, issue
+
+_LOGGER = logging.getLogger(__name__)
+MAX_PCM = 8192
+LAN_NETWORKS = tuple(ipaddress.IPv4Network(cidr) for cidr in
+                     ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8', '169.254.0.0/16'))
+
+
+class AudioBudget:
+    """Bound peer traffic to limit audio queues."""
+    def __init__(self):
+        self.tokens = 192000.0
+        self.last = time.monotonic()
+
+    def allow(self, size):
+        now = time.monotonic()
+        self.tokens = min(192000.0, self.tokens + (now - self.last) * 96000)
+        self.last = now
+        if size > self.tokens:
+            return False
+        self.tokens -= size
+        return True
+
+
+@dataclass
+class Call:
+    call_id: str
+    caller_id: str
+    address: str
+    port: int
+    name: str
+    action: str
+    state: str = "ringing"
+    owner: object = None
+    socket: object = None
+    timer: object = None
+    incoming_budget: object = None
+    outgoing_budget: object = None
+    talking: bool = False
+    talk_segment: int = 0
+    send_lock: object = field(default_factory=asyncio.Lock)
+    send_waiters: int = 0
+    outgoing: bool = False
+
+
+class Bridge:
+    def __init__(self, key, local_ip, port, virtual_id, display_name, publish, notify, management_url=None):
+        self.key = key
+        self.local_ip = str(ipaddress.IPv4Address(local_ip))
+        self.port = port
+        self.virtual_id = virtual_id
+        self.display_name = display_name
+        self.publish = publish
+        self.notify = notify
+        self.management_url = management_url
+        self.verifier = TokenVerifier(key)
+        self.call = None
+        self.runner = None
+        self.session = None
+        self.lock = asyncio.Lock()
+        self.discovery = None
+        self.last_reason = ''
+
+    def snapshot(self):
+        c = self.call
+        return {"state": c.state if c else "idle", "caller": c.name if c else "", "call_id": c.call_id if c else "",
+                "reason": self.last_reason if not c else "", "kiosks": self.discovery.snapshot() if self.discovery else []}
+
+    def _publish_state(self):
+        self.publish({"type": "state", **self.snapshot()}, None)
+
+    def app(self):
+        app = web.Application(client_max_size=16384)
+        app.router.add_get('/', self.management_landing)
+        app.router.add_get('/api/intercom/identity', self.identity)
+        app.router.add_post('/api/intercom/call', self.incoming)
+        app.router.add_post('/api/intercom/call/{call_id}', self.signal)
+        app.router.add_get('/api/intercom/audio/{call_id}', self.audio)
+        return app
+
+    async def start(self):
+        self.session = ClientSession(timeout=ClientTimeout(total=4))
+        self.runner = web.AppRunner(self.app(), access_log=None)
+        await self.runner.setup()
+        try:
+            await web.TCPSite(self.runner, self.local_ip, self.port).start()
+        except Exception:
+            await self.runner.cleanup()
+            await self.session.close()
+            raise
+
+    async def stop(self):
+        await self.end(notify_peer=True)
+        if self.runner:
+            await self.runner.cleanup()
+        if self.session:
+            await self.session.close()
+
+    @staticmethod
+    def _is_lan(request):
+        # Bind only to an explicit local interface; never trust proxy headers.
+        # Shared-key holders on RFC1918 networks and loopback may call.
+        try:
+            address = ipaddress.IPv4Address(request.remote)
+            return any(address in network for network in LAN_NETWORKS)
+        except (TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def _bearer(request):
+        h = request.headers.get('Authorization', '')
+        return h[7:] if h.startswith('Bearer ') else ''
+
+    async def management_landing(self, request):
+        if not self._is_lan(request):
+            raise web.HTTPForbidden()
+        target = self.management_url() if self.management_url else None
+        if not target:
+            return web.Response(status=503, text='Virtual kiosk management is unavailable. Set the Home Assistant local URL and check the integration logs.',
+                                headers={'Cache-Control': 'no-store'})
+        # Use a fixed fragment so the switcher's #dashboard/#intercom fragment
+        # is not inherited when the browser follows the redirect.
+        return web.Response(status=302, headers={'Location': target + '#virtual-kiosk', 'Cache-Control': 'no-store'})
+
+    async def identity(self, request):
+        if not self._is_lan(request):
+            raise web.HTTPForbidden()
+        return web.json_response({'id': self.virtual_id, 'name': self.display_name, 'version': 'bridge-0.5',
+                                  'enabled': True, 'endpoint': {'port': self.port, 'tls': False},
+                                  'key': fingerprint(self.key), 'dnd': False, 'video': False})
+
+    async def incoming(self, request):
+        if not self._is_lan(request):
+            raise web.HTTPForbidden()
+        try:
+            body = await asyncio.wait_for(request.json(), 3)
+            caller = body['from']
+            call_id = body['call']
+            sender = caller['id']
+            port = caller['port']
+            name = caller.get('name', sender)
+            if (body.get('kind') != 'call' or not isinstance(call_id, str) or not 0 < len(call_id) <= 128
+                or not all(ch.isascii() and (ch.isalnum() or ch in '-_') for ch in call_id)
+                or not isinstance(sender, str) or not re.fullmatch(r'[A-Za-z0-9-]{1,48}', sender) or type(port) is not int or not 1 <= port <= 65535
+                or not isinstance(name, str) or len(name) > 128 or caller.get('tls', False) is not False):
+                raise ValueError('invalid invite')
+        except (ValueError, TypeError, KeyError, asyncio.TimeoutError):
+            raise web.HTTPBadRequest()
+        if not self.verifier.verify(self._bearer(request), call_id, sender):
+            raise web.HTTPForbidden()
+        async with self.lock:
+            if self.call:
+                return web.json_response({'status': 'busy'})
+            self.last_reason = ''
+            c = Call(call_id, sender, request.remote, port, name, 'KPI_DECLINE_' + secrets.token_urlsafe(24))
+            c.incoming_budget = AudioBudget()
+            c.outgoing_budget = AudioBudget()
+            self.call = c
+            c.timer = asyncio.create_task(self._expire(c, 35, 'missed'))
+            self._publish_state()
+            asyncio.create_task(self._notify_safely(c))
+        return web.json_response({'status': 'ringing', 'video': False})
+
+    async def _notify_safely(self, c):
+        try:
+            await self.notify(c)
+        except Exception:
+            _LOGGER.exception('Failed to send incoming call notification')
+
+    async def _expire(self, c, seconds, action):
+        try:
+            await asyncio.sleep(seconds)
+            if self.call is c:
+                await self.end(notify_peer=True, action=action, expected=c)
+        except asyncio.CancelledError:
+            pass
+
+    async def signal(self, request):
+        if not self._is_lan(request):
+            raise web.HTTPForbidden()
+        call_id = request.match_info['call_id']
+        try:
+            body = await asyncio.wait_for(request.json(), 3)
+            action = body.get('action')
+        except (ValueError, TypeError, asyncio.TimeoutError):
+            raise web.HTTPBadRequest()
+        c = self.call
+        if (not c or request.remote != c.address or c.call_id != call_id
+            or action not in {'answer', 'decline', 'cancel', 'hangup', 'missed'}
+            or not self.verifier.verify(self._bearer(request), call_id, c.caller_id)):
+            raise web.HTTPForbidden()
+        if action == 'answer':
+            async with self.lock:
+                if self.call is not c or not c.outgoing or c.state != 'calling':
+                    raise web.HTTPForbidden()
+                c.timer.cancel()
+                c.state = 'connecting'
+                c.timer = asyncio.create_task(self._expire(c, 10, 'hangup'))
+                self._publish_state()
+                asyncio.create_task(self._connect_outgoing(c))
+        else:
+            self.last_reason = {'decline':'Call declined', 'missed':'No answer',
+                                'cancel':'Call cancelled', 'hangup':'Call ended'}[action]
+            await self.end(notify_peer=False, expected=c)
+        return web.json_response({'ok': True})
+
+    async def _send_signal(self, c, action):
+        token = issue(self.key, c.call_id, self.virtual_id, secrets.token_urlsafe(12))
+        url = f'http://{c.address}:{c.port}/api/intercom/call/{c.call_id}'
+        try:
+            async with self.session.post(url, json={'action': action}, headers={'Authorization': 'Bearer ' + token}, allow_redirects=False) as response:
+                return response.status == 200
+        except Exception as err:
+            _LOGGER.warning('Kiosk signal failed: %s', type(err).__name__)
+            return False
+
+    async def place_call(self, owner, kiosk_id):
+        if not self.discovery:
+            raise ValueError('Kiosk discovery is unavailable')
+        peer = self.discovery.peers.get(kiosk_id)
+        if peer is None:
+            raise ValueError('Kiosk is no longer discovered')
+        await self.discovery.probe(peer)
+        if self.discovery.peers.get(kiosk_id) is not peer or peer.status != 'ready':
+            raise ValueError(f'Kiosk is not ready: {peer.status}')
+        async with self.lock:
+            if self.call:
+                raise ValueError('Another call is already active')
+            self.last_reason = ''
+            call_id = secrets.token_urlsafe(18)
+            c = Call(call_id, peer.kiosk_id, peer.address, peer.intercom_port, peer.name, '',
+                     state='calling', owner=owner, outgoing=True)
+            c.incoming_budget = AudioBudget()
+            c.outgoing_budget = AudioBudget()
+            self.call = c
+            c.timer = asyncio.create_task(self._expire(c, 40, 'cancel'))
+            self._publish_state()
+        payload = {'call': c.call_id, 'kind': 'call',
+                   'from': {'id': self.virtual_id, 'name': self.display_name,
+                            'address': self.local_ip, 'port': self.port, 'version': 'bridge-0.5'}}
+        signed = issue(self.key, c.call_id, self.virtual_id, secrets.token_urlsafe(12))
+        try:
+            async with self.session.post(f'http://{c.address}:{c.port}/api/intercom/call',
+                json=payload, headers={'Authorization': 'Bearer ' + signed}, allow_redirects=False) as response:
+                if response.status != 200:
+                    raise ValueError('Kiosk refused the call')
+                raw = await response.content.read(16385)
+                if len(raw) > 16384:
+                    raise ValueError('Kiosk response too large')
+                data = json.loads(raw)
+                status = data.get('status') if isinstance(data, dict) else None
+                if status not in {'ringing', 'auto'}:
+                    raise ValueError(f'Kiosk could not ring: {status or "unknown"}')
+        except (ClientError, OSError, ValueError, TypeError, asyncio.TimeoutError) as exc:
+            if self.call is c:
+                self.last_reason = 'Could not start call'
+            await self.end(notify_peer=False, expected=c)
+            raise ValueError('Could not start the kiosk call') from exc
+        if self.call is not c:
+            # A disconnect may have raced the invite; cancel after it was accepted.
+            await self._send_signal(c, 'cancel')
+            raise ValueError('Call ended before the kiosk responded')
+
+    async def _connect_outgoing(self, c):
+        token = issue(self.key, c.call_id, self.virtual_id, secrets.token_urlsafe(12))
+        try:
+            ws = await asyncio.wait_for(self.session.ws_connect(
+                f'http://{c.address}:{c.port}/api/intercom/audio/{c.call_id}',
+                params={'token': token}, max_msg_size=MAX_PCM, heartbeat=20), 5)
+            if self.call is not c or c.state != 'connecting':
+                await ws.close()
+                return
+            await self._relay_audio(c, ws)
+        except (ClientError, OSError, ValueError, asyncio.TimeoutError):
+            if self.call is c:
+                self.last_reason = 'Unable to connect audio'
+                await self.end(notify_peer=True, expected=c)
+
+    async def answer(self, owner):
+        async with self.lock:
+            c = self.call
+            if not c or c.state != 'ringing':
+                raise ValueError('No call is ringing')
+            c.owner = owner
+            c.state = 'connecting'
+            c.timer.cancel()
+            c.timer = asyncio.create_task(self._expire(c, 10, 'hangup'))
+            self._publish_state()
+        if not await self._send_signal(c, 'answer'):
+            await self.end(notify_peer=False, expected=c)
+            raise ValueError('The kiosk did not accept the answer')
+
+    async def end(self, notify_peer=True, action=None, owner=None, expected=None):
+        async with self.lock:
+            c = self.call
+            if not c or (expected is not None and c is not expected):
+                return
+            if owner is not None and c.owner is not None and c.owner is not owner:
+                raise ValueError('Call belongs to another connection')
+            self.call = None
+            if c.timer and c.timer is not asyncio.current_task():
+                c.timer.cancel()
+            self._publish_state()
+        if notify_peer:
+            await self._send_signal(c, action or ('cancel' if c.outgoing and c.state == 'calling' else
+                                                   'decline' if c.state == 'ringing' else 'hangup'))
+        if c.socket:
+            await c.socket.close()
+
+    async def audio(self, request):
+        c = self.call
+        if (not self._is_lan(request) or not c or request.remote != c.address or c.call_id != request.match_info['call_id']
+            or c.state != 'connecting' or not self.verifier.verify(request.query.get('token', ''), c.call_id, c.caller_id)):
+            raise web.HTTPForbidden()
+        ws = web.WebSocketResponse(max_msg_size=MAX_PCM, heartbeat=20)
+        await ws.prepare(request)
+        if self.call is not c or c.state != 'connecting':
+            await ws.close()
+            return ws
+        await self._relay_audio(c, ws)
+        return ws
+
+    async def _relay_audio(self, c, ws):
+        c.socket = ws
+        c.state = 'in_call'
+        c.timer.cancel()
+        c.timer = asyncio.create_task(self._expire(c, 600, 'hangup'))
+        self._publish_state()
+        await ws.send_json({'type': 'talk', 'on': False})
+        try:
+            async for msg in ws:
+                if self.call is not c:
+                    break
+                if msg.type == WSMsgType.BINARY and 0 < len(msg.data) <= MAX_PCM and len(msg.data) % 2 == 0:
+                    if not c.incoming_budget.allow(len(msg.data)):
+                        _LOGGER.warning('Kiosk exceeded audio rate limit')
+                        break
+                    self.publish({'type': 'audio', 'pcm': base64.b64encode(msg.data).decode()}, c.owner)
+                elif msg.type == WSMsgType.TEXT and '"end"' in msg.data:
+                    break
+                elif msg.type == WSMsgType.ERROR:
+                    break
+        finally:
+            if self.call is c:
+                await self.end(notify_peer=False, expected=c)
+
+    async def send_pcm(self, owner, data, segment=0):
+        c = self.call
+        if not c or c.owner is not owner or c.state != 'in_call' or not c.socket:
+            raise ValueError('No active call for this connection')
+        if not isinstance(data, str) or len(data) > 11000:
+            raise ValueError('Invalid audio')
+        try:
+            pcm = base64.b64decode(data, validate=True)
+        except (ValueError, TypeError):
+            raise ValueError('Invalid audio') from None
+        if not 0 < len(pcm) <= MAX_PCM or len(pcm) % 2:
+            raise ValueError('Invalid audio')
+        # Bound server-side work even if a custom client ignores the card's
+        # own in-flight limit. Recheck PTT after waiting for the FIFO lock.
+        if c.send_waiters >= 12:
+            raise ValueError('Audio queue is full')
+        c.send_waiters += 1
+        try:
+            async with c.send_lock:
+                if (self.call is not c or c.state != 'in_call' or not c.talking
+                        or c.talk_segment != segment):
+                    return
+                if not c.outgoing_budget.allow(len(pcm)):
+                    raise ValueError('Audio rate limit exceeded')
+                await c.socket.send_bytes(pcm)
+        finally:
+            c.send_waiters -= 1
+
+    async def set_talk(self, owner, on, segment=0):
+        c = self.call
+        if not c or c.owner is not owner or c.state != 'in_call' or not c.socket:
+            raise ValueError('No active call for this connection')
+        c.talking = on
+        c.talk_segment = segment
+        async with c.send_lock:
+            if self.call is c and c.state == 'in_call' and c.talking == on and c.talk_segment == segment:
+                await c.socket.send_json({'type': 'talk', 'on': on})

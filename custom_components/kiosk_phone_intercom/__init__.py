@@ -1,0 +1,263 @@
+"""Experimental kiosk intercom bridge for one authorized HA user."""
+from contextlib import suppress
+import logging
+import secrets
+from pathlib import Path
+
+import probatio
+from homeassistant.components import websocket_api, persistent_notification, frontend, panel_custom
+from homeassistant.components.http import StaticPathConfig
+from homeassistant.components.zeroconf import async_get_async_instance
+from homeassistant.core import callback
+from homeassistant.exceptions import HomeAssistantError
+
+from .bridge import Bridge
+from .const import DOMAIN
+from .dashboard import ensure_dashboard
+from .discovery import KioskDiscovery, safe_admin_origin
+from .mdns import Announcer, announcement
+
+_LOGGER = logging.getLogger(__name__)
+MANAGEMENT_PATH = 'kiosk-phone-intercom-manage'
+
+
+async def async_setup(hass, config):
+    await hass.http.async_register_static_paths([
+        StaticPathConfig('/kiosk_phone_intercom/card.js', str(Path(__file__).parent / 'frontend' / 'card.js'), False),
+        StaticPathConfig('/kiosk_phone_intercom/management.js', str(Path(__file__).parent / 'frontend' / 'management.js'), False),
+        StaticPathConfig('/kiosk_phone_intercom/vendor', str(Path(__file__).parent / 'frontend' / 'vendor'), False),
+    ])
+    for handler in (ws_subscribe, ws_action, ws_audio, ws_talk, ws_call, ws_management):
+        websocket_api.async_register_command(hass, handler)
+    data = hass.data.setdefault(DOMAIN, {})
+    data['management_panel_available'] = False
+    try:
+        if frontend.async_panel_exists(hass, MANAGEMENT_PATH):
+            raise ValueError('The virtual kiosk management URL is already in use')
+        await panel_custom.async_register_panel(
+            hass, frontend_url_path=MANAGEMENT_PATH,
+            webcomponent_name='kiosk-phone-management',
+            module_url='/kiosk_phone_intercom/management.js',
+            sidebar_title=None, require_admin=False,
+        )
+        data['management_panel_available'] = True
+    except Exception:
+        _LOGGER.exception('Could not register the virtual kiosk management page')
+        persistent_notification.async_create(
+            hass, 'The virtual kiosk management page could not be registered. Check Home Assistant logs for a URL conflict.',
+            title='Phone Intercom management', notification_id='kiosk_phone_intercom_management')
+    return True
+
+
+def management_target(hass, entry):
+    """Return only a Home Assistant-configured LAN origin, never a request Host."""
+    if not hass.data.get(DOMAIN, {}).get('management_panel_available'):
+        return None
+    if hass.config.internal_url:
+        origin = safe_admin_origin(hass.config.internal_url)
+    else:
+        api = hass.config.api
+        origin = safe_admin_origin(f'{"https" if api.use_ssl else "http"}://{entry.data["local_ip"]}:{api.port}') if api else ''
+    return f'{origin}/{MANAGEMENT_PATH}' if origin else None
+
+
+async def async_setup_entry(hass, entry):
+    try:
+        await ensure_dashboard(hass, entry)
+    except Exception as exc:
+        _LOGGER.exception('Could not automatically create the intercom dashboard')
+        persistent_notification.async_create(
+            hass, 'Could not create the Phone Intercom dashboard or card resource. '
+            'See the integration README for manual setup and the Home Assistant logs for details.',
+            title='Phone Intercom setup', notification_id='kiosk_phone_intercom_dashboard')
+    d = entry.data
+    subscribers = {}
+    virtual_id = 'phone-' + entry.entry_id.lower()[:20]
+
+    def publish(event, owner):
+        for connection, send in list(subscribers.items()):
+            if owner is None or connection is owner:
+                try:
+                    send(event)
+                except Exception:
+                    _LOGGER.exception('Could not deliver intercom event')
+
+    async def notify(call):
+        await hass.services.async_call('notify', d['notify_service'], {
+            'title': 'Intercom call', 'message': f'{call.name} is calling',
+            'data': {'tag': 'kiosk-phone-intercom', 'clickAction': d.get('dashboard_path', '/lovelace/intercom'),
+                     'actions': [{'action': 'URI', 'title': 'Open', 'uri': d.get('dashboard_path', '/lovelace/intercom')},
+                                 {'action': call.action, 'title': 'Decline', 'authenticationRequired': True}]}
+        }, blocking=True)
+
+    bridge = Bridge(d['key'], d['local_ip'], d['port'], virtual_id,
+                    d['display_name'], publish, notify, management_url=lambda: management_target(hass, entry))
+    try:
+        await bridge.start()
+        packet = announcement(virtual_id, d['display_name'], d['local_ip'], d['port'])
+        goodbye = announcement(virtual_id, d['display_name'], d['local_ip'], d['port'], 0)
+        announcer = Announcer(d['local_ip'], packet, goodbye)
+        await announcer.start()
+        aio_zeroconf = await async_get_async_instance(hass)
+        discovery = KioskDiscovery(aio_zeroconf.zeroconf, bridge)
+        bridge.discovery = discovery
+        await discovery.start()
+    except Exception as exc:
+        if 'discovery' in locals():
+            with suppress(Exception):
+                await discovery.stop()
+        if 'announcer' in locals():
+            with suppress(Exception):
+                await announcer.stop()
+        if bridge.runner:
+            with suppress(Exception):
+                await bridge.stop()
+        raise HomeAssistantError(f'Cannot start LAN listener or discovery: {exc}') from exc
+
+    def on_notification(event):
+        c = bridge.call
+        if (c and c.state == 'ringing' and event.data.get('action') == c.action
+            and event.context.user_id == d['user_id']):
+            hass.async_create_task(bridge.end(notify_peer=True, expected=c))
+
+    remove_listener = hass.bus.async_listen('mobile_app_notification_action', on_notification)
+    hass.data[DOMAIN]['active'] = {'bridge': bridge, 'subscribers': subscribers, 'entry': entry,
+                                    'announcer': announcer, 'discovery': discovery, 'remove_listener': remove_listener}
+    return True
+
+
+async def async_unload_entry(hass, entry):
+    active = hass.data[DOMAIN].pop('active', None)
+    if active:
+        active['remove_listener']()
+        await active['announcer'].stop()
+        await active['discovery'].stop()
+        await active['bridge'].stop()
+    return True
+
+
+def get_active(hass, connection, msg):
+    active = hass.data.get(DOMAIN, {}).get('active')
+    if not active:
+        connection.send_error(msg['id'], 'not_ready', 'Integration is not configured')
+        return None
+    if connection.user.id != active['entry'].data['user_id']:
+        connection.send_error(msg['id'], 'unauthorized', 'This user is not authorized for intercom')
+        return None
+    return active
+
+
+@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/subscribe'})
+@callback
+def ws_subscribe(hass, connection, msg):
+    active = get_active(hass, connection, msg)
+    if not active:
+        return
+    subscribers = active['subscribers']
+    if connection in subscribers:
+        connection.send_error(msg['id'], 'already_subscribed', 'Already subscribed')
+        return
+    message_id = msg['id']
+    subscribers[connection] = lambda event: connection.send_event(message_id, event)
+
+    @callback
+    def unsubscribe():
+        subscribers.pop(connection, None)
+        c = active['bridge'].call
+        if c and c.owner is connection:
+            hass.async_create_task(active['bridge'].end(owner=connection, expected=c))
+
+    connection.subscriptions[message_id] = unsubscribe
+    connection.send_result(message_id)
+    connection.send_event(message_id, {'type': 'state', **active['bridge'].snapshot()})
+
+
+@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/action', probatio.Required('action'): str})
+@websocket_api.async_response
+async def ws_action(hass, connection, msg):
+    active = get_active(hass, connection, msg)
+    if not active:
+        return
+    if connection not in active['subscribers']:
+        connection.send_error(msg['id'], 'not_subscribed', 'Open the intercom card first')
+        return
+    try:
+        action = msg['action']
+        if action == 'answer':
+            await active['bridge'].answer(connection)
+        elif action in ('decline', 'hangup'):
+            await active['bridge'].end(owner=connection)
+        else:
+            raise ValueError('Unknown action')
+    except ValueError as exc:
+        connection.send_error(msg['id'], 'invalid_action', str(exc))
+        return
+    connection.send_result(msg['id'])
+
+
+@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/audio', probatio.Required('pcm'): str, probatio.Optional('segment', default=0): int})
+@websocket_api.async_response
+async def ws_audio(hass, connection, msg):
+    active = get_active(hass, connection, msg)
+    if not active:
+        return
+    try:
+        await active['bridge'].send_pcm(connection, msg['pcm'], msg.get('segment', 0))
+    except (ValueError, ConnectionError) as exc:
+        connection.send_error(msg['id'], 'audio_error', str(exc))
+        return
+    connection.send_result(msg['id'])
+
+
+@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/talk', probatio.Required('on'): bool, probatio.Optional('segment', default=0): int})
+@websocket_api.async_response
+async def ws_talk(hass, connection, msg):
+    active = get_active(hass, connection, msg)
+    if not active:
+        return
+    try:
+        await active['bridge'].set_talk(connection, msg['on'], msg.get('segment', 0))
+    except (ValueError, ConnectionError) as exc:
+        connection.send_error(msg['id'], 'talk_error', str(exc))
+        return
+    connection.send_result(msg['id'])
+
+
+@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/call', probatio.Required('kiosk_id'): str})
+@websocket_api.async_response
+async def ws_call(hass, connection, msg):
+    active = get_active(hass, connection, msg)
+    if not active:
+        return
+    if connection not in active['subscribers']:
+        connection.send_error(msg['id'], 'not_subscribed', 'Open the intercom card first')
+        return
+    try:
+        await active['bridge'].place_call(connection, msg['kiosk_id'])
+    except (ValueError, ConnectionError) as exc:
+        connection.send_error(msg['id'], 'call_error', str(exc))
+        return
+    connection.send_result(msg['id'])
+
+
+@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/management'})
+@callback
+def ws_management(hass, connection, msg):
+    active = hass.data.get(DOMAIN, {}).get('active')
+    if not active:
+        connection.send_error(msg['id'], 'not_ready', 'Integration is not configured')
+        return
+    if connection.user.id != active['entry'].data['user_id'] and not connection.user.is_admin:
+        connection.send_error(msg['id'], 'unauthorized', 'This user is not authorized for virtual kiosk management')
+        return
+    bridge = active['bridge']
+    path = active['entry'].data.get('dashboard_path', '/lovelace/intercom')
+    if not isinstance(path, str) or not path.startswith('/') or path.startswith('//'):
+        path = '/lovelace/intercom'
+    connection.send_result(msg['id'], {
+        'name': bridge.display_name,
+        'state': bridge.snapshot()['state'],
+        'version': '0.5.0',
+        'kiosks': active['discovery'].management_snapshot(),
+        'dashboard_path': path,
+    })

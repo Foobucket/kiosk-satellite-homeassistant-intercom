@@ -1,0 +1,204 @@
+"""Phone-initiated calling over real local HTTP and WebSocket sockets."""
+import asyncio
+import base64
+import secrets
+import pytest
+from aiohttp import ClientSession, web, WSMsgType
+from custom_components.kiosk_phone_intercom.auth import TokenVerifier, fingerprint, issue
+from custom_components.kiosk_phone_intercom.bridge import Bridge
+from custom_components.kiosk_phone_intercom.discovery import KioskDiscovery, Peer
+
+KEY = 'not-a-real-key'
+
+
+@pytest.fixture
+async def outgoing_env():
+    client = ClientSession()
+    received = asyncio.Queue()
+    actions = []
+    state = {'enabled':True, 'dnd':False, 'key':fingerprint(KEY), 'tls':False, 'invite_gate':None}
+    verifier = TokenVerifier(KEY)
+    peer = {'port':0, 'ws':None, 'invite':None}
+
+    async def identity(request):
+        return web.json_response({'id':'living-room', 'name':'Living Room', 'enabled':state['enabled'],
+            'key':state['key'], 'dnd':state['dnd'], 'endpoint':{'port':peer['port'], 'tls':state['tls']}})
+
+    async def invite(request):
+        body = await request.json()
+        auth = request.headers.get('Authorization','').removeprefix('Bearer ')
+        if not verifier.verify(auth, body['call'], 'phone-test'):
+            raise web.HTTPForbidden()
+        peer['invite'] = body
+        if state['invite_gate'] is not None:
+            await state['invite_gate'].wait()
+        return web.json_response({'status':'ringing', 'video':False})
+
+    async def signal(request):
+        auth = request.headers.get('Authorization','').removeprefix('Bearer ')
+        if not verifier.verify(auth, request.match_info['call'], 'phone-test'):
+            raise web.HTTPForbidden()
+        actions.append((await request.json())['action'])
+        return web.json_response({'ok':True})
+
+    async def audio(request):
+        if not verifier.verify(request.query.get('token',''), request.match_info['call'], 'phone-test'):
+            raise web.HTTPForbidden()
+        ws = web.WebSocketResponse()
+        await ws.prepare(request); peer['ws'] = ws
+        async for msg in ws:
+            if msg.type in (WSMsgType.TEXT, WSMsgType.BINARY):
+                await received.put(msg.data)
+        return ws
+
+    app = web.Application()
+    app.router.add_get('/api/intercom/identity', identity)
+    app.router.add_post('/api/intercom/call', invite)
+    app.router.add_post('/api/intercom/call/{call}', signal)
+    app.router.add_get('/api/intercom/audio/{call}', audio)
+    runner = web.AppRunner(app); await runner.setup()
+    site = web.TCPSite(runner, '127.0.0.1', 0); await site.start()
+    peer['port'] = site._server.sockets[0].getsockname()[1]
+    events = []
+    async def notify(_): raise AssertionError('outgoing calls do not send incoming push')
+    bridge = Bridge(KEY,'127.0.0.1',0,'phone-test','Phone',lambda event, owner: events.append((event,owner)),notify)
+    await bridge.start()
+    bridge.port = bridge.runner.sites.copy().pop()._server.sockets[0].getsockname()[1]
+    discovery = KioskDiscovery(None, bridge)
+    discovery.peers['living-room'] = Peer('ks-living-room','living-room','Living Room','127.0.0.1',peer['port'],False)
+    bridge.discovery = discovery
+    yield bridge, discovery, peer, state, client, received, actions, events
+    await discovery.stop(); await bridge.stop(); await runner.cleanup(); await client.close()
+
+
+async def answer(bridge, call, client, action='answer'):
+    signed = issue(KEY,call,'living-room',secrets.token_urlsafe(10))
+    return await client.post(f'http://127.0.0.1:{bridge.port}/api/intercom/call/{call}',
+                             headers={'Authorization':'Bearer '+signed}, json={'action':action})
+
+
+async def test_outgoing_answer_audio_and_hangup(outgoing_env):
+    bridge, discovery, peer, _, client, received, actions, events = outgoing_env
+    owner=object()
+    await discovery.probe(discovery.peers['living-room'])
+    assert discovery.snapshot()[0]['status'] == 'ready'
+    await bridge.place_call(owner,'living-room')
+    call = bridge.call.call_id
+    assert peer['invite']['from']['id'] == 'phone-test' and peer['invite']['from']['port'] == bridge.port
+    assert bridge.snapshot()['state'] == 'calling'
+    assert (await answer(bridge,call,client)).status == 200
+    assert '"on": false' in (await asyncio.wait_for(received.get(),2))
+    assert bridge.snapshot()['state'] == 'in_call'
+    pcm = b'\x12\x00\x34\x00'
+    await peer['ws'].send_bytes(pcm)
+    for _ in range(100):
+        if any(e[0].get('type') == 'audio' for e in events): break
+        await asyncio.sleep(.001)
+    assert base64.b64decode([e for e in events if e[0].get('type')=='audio'][0][0]['pcm']) == pcm
+    await bridge.set_talk(owner,True)
+    assert '"on": true' in (await asyncio.wait_for(received.get(),2))
+    await bridge.send_pcm(owner,base64.b64encode(pcm).decode())
+    assert await asyncio.wait_for(received.get(),2) == pcm
+    await bridge.end(owner=owner)
+    assert actions[-1]=='hangup' and bridge.snapshot()['state']=='idle'
+
+
+async def test_outgoing_cancel_decline_and_bad_key(outgoing_env):
+    bridge, discovery, peer, state, client, _, actions, _ = outgoing_env
+    owner=object()
+    state['key']='bad'
+    await discovery.probe(discovery.peers['living-room'])
+    assert discovery.peers['living-room'].status == 'key'
+    with pytest.raises(ValueError): await bridge.place_call(owner,'living-room')
+    state['key']=fingerprint(KEY)
+    await bridge.place_call(owner,'living-room')
+    call=bridge.call.call_id
+    await bridge.end(owner=owner)
+    assert actions[-1]=='cancel'
+    await bridge.place_call(owner,'living-room')
+    call=bridge.call.call_id
+    assert (await answer(bridge,call,client,action='decline')).status == 200
+    assert bridge.call is None and bridge.snapshot()['reason']=='Call declined'
+
+
+async def test_probe_refuses_dnd_tls_and_unknown(outgoing_env):
+    bridge, discovery, _, state, _, _, _, _ = outgoing_env
+    owner=object(); p=discovery.peers['living-room']
+    with pytest.raises(ValueError): await bridge.place_call(owner,'nonexistent')
+    state['dnd']=True; await discovery.probe(p); assert p.status=='dnd'
+    with pytest.raises(ValueError): await bridge.place_call(owner,'living-room')
+    state['dnd']=False; state['tls']=True; await discovery.probe(p); assert p.status=='tls'
+    with pytest.raises(ValueError): await bridge.place_call(owner,'living-room')
+
+
+async def test_real_mdns_service_discovery(outgoing_env):
+    import socket
+    from zeroconf import IPVersion
+    from zeroconf.asyncio import AsyncServiceInfo, AsyncZeroconf
+    from custom_components.kiosk_phone_intercom.discovery import SERVICE
+
+    bridge, old, peer, _, _, _, _, _ = outgoing_env
+    azc = AsyncZeroconf(interfaces=['127.0.0.1'], ip_version=IPVersion.V4Only)
+    actual = KioskDiscovery(azc.zeroconf, bridge)
+    bridge.discovery = actual
+    info = AsyncServiceInfo(SERVICE, 'ks-living-room.'+SERVICE,
+        addresses=[socket.inet_aton('127.0.0.1')], port=1,
+        properties={'id':'living-room','name':'Living Room','version':'test','port':str(peer['port']), 'admin':'https://kitchen.local:8443'},
+        server='ks-living-room.local.')
+    try:
+        await actual.start()
+        await azc.async_register_service(info)
+        for _ in range(100):
+            found = actual.peers.get('living-room')
+            if found and found.status == 'ready': break
+            await asyncio.sleep(.05)
+        assert actual.peers['living-room'].status == 'ready'
+        assert actual.snapshot()[0]['name'] == 'Living Room'
+        assert actual.management_snapshot()[0]['origin'] == 'https://kitchen.local:8443'
+        assert actual.management_snapshot()[0]['version'] == 'test'
+    finally:
+        await azc.async_unregister_service(info)
+        await actual.stop()
+        await azc.async_close()
+        bridge.discovery = old
+
+
+async def test_kiosk_style_unsolicited_packet_is_discovered(outgoing_env):
+    from zeroconf import IPVersion
+    from zeroconf.asyncio import AsyncZeroconf
+    from custom_components.kiosk_phone_intercom.mdns import Announcer, announcement
+
+    bridge, old, peer, _, _, _, _, _ = outgoing_env
+    azc = AsyncZeroconf(interfaces=['127.0.0.1'], ip_version=IPVersion.V4Only)
+    actual = KioskDiscovery(azc.zeroconf, bridge)
+    bridge.discovery = actual
+    packet = announcement('living-room','Living Room','127.0.0.1',peer['port'])
+    goodbye = announcement('living-room','Living Room','127.0.0.1',peer['port'],0)
+    sender = Announcer('127.0.0.1',packet,goodbye)
+    try:
+        await actual.start(); await sender.start()
+        for _ in range(100):
+            found = actual.peers.get('living-room')
+            if found and found.status == 'ready': break
+            await asyncio.sleep(.05)
+        assert actual.peers['living-room'].status == 'ready'
+    finally:
+        await sender.stop(); await actual.stop(); await azc.async_close()
+        bridge.discovery = old
+
+
+async def test_disconnect_during_invite_sends_cancel_after_accept(outgoing_env):
+    bridge, discovery, peer, state, _, _, actions, _ = outgoing_env
+    state['invite_gate'] = asyncio.Event()
+    owner = object()
+    task = asyncio.create_task(bridge.place_call(owner, 'living-room'))
+    for _ in range(100):
+        if peer['invite'] is not None: break
+        await asyncio.sleep(.005)
+    assert peer['invite'] is not None
+    await bridge.end(owner=owner)
+    state['invite_gate'].set()
+    with pytest.raises(ValueError, match='Call ended'):
+        await task
+    assert actions == ['cancel', 'cancel']
+    assert bridge.call is None
