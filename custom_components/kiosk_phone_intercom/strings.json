@@ -6,11 +6,11 @@
         "description": "Select the Home Assistant user and enter the shared intercom key. If multiple networks are enabled, choose the one your kiosks can reach. The kiosk LAN connection is unencrypted; see README.",
         "data": {
           "key": "Shared intercom key",
-          "notify_service": "Phone notify service (mobile_app_...)",
           "port": "LAN listener port",
           "display_name": "Name shown on kiosk",
           "user_id": "Authorized Home Assistant user",
-          "network": "Network for kiosk connections"
+          "network": "Network for kiosk connections",
+          "notify_entity": "Companion app notification entity"
         }
       },
       "reconfigure": {
@@ -22,7 +22,7 @@
       }
     },
     "error": {
-      "invalid_notify": "Enter a mobile_app_ notification service name without notify.",
+      "invalid_notify": "Select an enabled Companion app notification entity with an available notification action.",
       "invalid_key": "Enter the shared key.",
       "invalid_user": "Choose an active Home Assistant user.",
       "port_in_use": "Another phone is already using this port.",

@@ -1,11 +1,11 @@
 """Configure one shared-key phone endpoint."""
-import re
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.helpers import selector
 from homeassistant.exceptions import HomeAssistantError
 from .const import DOMAIN
 from .network import async_available_networks
+from .notifications import mobile_notify_target
 
 
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -25,8 +25,9 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         users = [user for user in await self.hass.auth.async_get_users()
                  if user.is_active and not user.system_generated]
         if user_input is not None:
-            if not re.fullmatch(r'mobile_app_[a-z0-9_]+', user_input['notify_service']):
-                errors['notify_service'] = 'invalid_notify'
+            notify_target = mobile_notify_target(self.hass, user_input['notify_entity'])
+            if not notify_target:
+                errors['notify_entity'] = 'invalid_notify'
             if not user_input['key'].strip():
                 errors['key'] = 'invalid_key'
             if user_input.get('user_id') not in {user.id for user in users}:
@@ -40,13 +41,15 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors['port'] = 'port_in_use'
             if not errors:
                 return self.async_create_entry(title=user_input['display_name'],
-                                               data={**user_input, 'network': selected or next(iter(networks))})
+                                               data={**user_input, 'notify_entity': notify_target[0],
+                                                     'network': selected or next(iter(networks))})
         fields = {
             vol.Required('user_id'): selector.SelectSelector(selector.SelectSelectorConfig(
                 options=[{'value': user.id, 'label': f'{user.name} ({user.id[:8]})'} for user in users],
                 mode=selector.SelectSelectorMode.DROPDOWN)),
             vol.Required('key'): selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)),
-            vol.Required('notify_service'): str,
+            vol.Required('notify_entity'): selector.EntitySelector(selector.EntitySelectorConfig(
+                filter={'domain': 'notify', 'integration': 'mobile_app'})),
             vol.Required('port', default=default_port): vol.All(vol.Coerce(int), vol.Range(min=1024, max=65535)),
             vol.Required('display_name', default='My phone'): vol.All(str, vol.Length(min=1, max=50)),
         }

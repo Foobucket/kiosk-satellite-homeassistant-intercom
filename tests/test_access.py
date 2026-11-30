@@ -89,3 +89,17 @@ async def test_unloading_one_entry_keeps_the_other(env):
     await async_unload_entry(hass, SimpleNamespace(entry_id='first'))
     assert hass.data['kiosk_phone_intercom']['entries'] == {'second': second}
     first['bridge'].stop.assert_awaited_once()
+
+
+def test_shared_dashboard_legacy_card_routes_by_view_and_enforces_user(env):
+    hass, _, first = env
+    first['entry'].data.update({'managed_dashboard': 'shared', 'dashboard_path': '/shared/alice'})
+    second = {'entry': SimpleNamespace(data={'user_id': 'other', 'managed_dashboard': 'shared',
+                                              'dashboard_path': '/shared/bob'}),
+              'bridge': Bridge(), 'subscribers': {}}
+    hass.data['kiosk_phone_intercom']['entries']['second'] = second
+    first_user = Connection('allowed')
+    ws_subscribe(hass, first_user, {'id': 1, 'dashboard_path': '/shared/alice'})
+    assert first_user in first['subscribers']
+    ws_subscribe(hass, first_user, {'id': 2, 'dashboard_path': '/shared/bob'})
+    assert first_user.errors[-1][1] == 'unauthorized'

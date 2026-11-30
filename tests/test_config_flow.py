@@ -1,6 +1,7 @@
 """Configuration and network selection flows."""
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
+import pytest
 
 from custom_components.kiosk_phone_intercom.config_flow import ConfigFlow
 
@@ -8,7 +9,13 @@ NETWORKS = {
     'lan': {'address': '192.168.1.2', 'label': 'LAN — 192.168.1.2/24'},
     'iot': {'address': '10.0.1.2', 'label': 'IoT — 10.0.1.2/24'},
 }
-DATA = {'user_id': 'user', 'key': 'key', 'notify_service': 'mobile_app_phone',
+@pytest.fixture(autouse=True)
+def notify_selection():
+    with patch('custom_components.kiosk_phone_intercom.config_flow.mobile_notify_target', return_value=('entity-registry-id', 'mobile_app_phone')):
+        yield
+
+
+DATA = {'user_id': 'user', 'key': 'key', 'notify_entity': 'notify.phone',
         'port': 8768, 'display_name': 'Second'}
 
 
@@ -21,6 +28,10 @@ def flow_for(entries=()):
     flow.async_show_form = Mock(side_effect=lambda **kwargs: kwargs)
     flow.async_create_entry = Mock(side_effect=lambda **kwargs: kwargs)
     return flow
+
+
+async def _target(hass, entity_id):
+    return ('entity-registry-id', 'mobile_app_phone')
 
 
 async def test_single_network_is_automatic_and_port_conflicts_are_rejected():
@@ -62,3 +73,10 @@ async def test_reconfigure_changes_network_without_losing_credentials():
         assert (await flow.async_step_reconfigure({'network': 'stale'}))['errors']['base'] == 'invalid_network'
         await flow.async_step_reconfigure({'network': 'iot'})
         flow.async_update_reload_and_abort.assert_called_once_with(entry, data_updates={'network': 'iot'})
+
+
+async def test_invalid_notify_entity_is_rejected():
+    flow = flow_for()
+    with patch('custom_components.kiosk_phone_intercom.config_flow.async_available_networks', new_callable=AsyncMock, return_value={'lan': NETWORKS['lan']}), \
+         patch('custom_components.kiosk_phone_intercom.config_flow.mobile_notify_target', return_value=None):
+        assert (await flow.async_step_user(DATA))['errors']['notify_entity'] == 'invalid_notify'

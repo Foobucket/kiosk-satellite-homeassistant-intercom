@@ -19,6 +19,7 @@ from .dashboard import ensure_dashboard
 from .discovery import KioskDiscovery, safe_admin_origin
 from .mdns import Announcer, announcement
 from .network import async_available_networks
+from .notifications import mobile_notify_target
 
 _LOGGER = logging.getLogger(__name__)
 MANAGEMENT_PATH = 'kiosk-phone-intercom-manage'
@@ -108,7 +109,14 @@ async def async_setup_entry(hass, entry):
                     _LOGGER.exception('Could not deliver intercom event')
 
     async def notify(call):
-        await hass.services.async_call('notify', d['notify_service'], {
+        if 'notify_entity' in d:
+            target = mobile_notify_target(hass, d['notify_entity'])
+            if not target:
+                raise HomeAssistantError('The selected Companion app notification entity or action is unavailable')
+            service = target[1]
+        else:
+            service = d['notify_service']  # Existing configurations retain their original action.
+        await hass.services.async_call('notify', service, {
             'title': 'Intercom call', 'message': f'{call.name} is calling',
             'data': {'tag': f'kiosk-phone-intercom-{entry.entry_id}', 'clickAction': d.get('dashboard_path', '/lovelace/intercom'),
                      'actions': [{'action': 'URI', 'title': 'Open', 'uri': d.get('dashboard_path', '/lovelace/intercom')},
@@ -178,7 +186,10 @@ def get_active(hass, connection, msg, *, management=False):
                if connection.user.id == active['entry'].data['user_id'] or (management and connection.user.is_admin)]
     path = msg.get('dashboard_path', '').split('/')
     if len(path) > 1 and path[1]:
-        matches = [key for key, active in entries.items() if active['entry'].data.get('managed_dashboard') == path[1]]
+        full_path = '/' + '/'.join(path[1:3])
+        matches = [key for key, active in entries.items() if active['entry'].data.get('dashboard_path') == full_path]
+        if not matches:
+            matches = [key for key, active in entries.items() if active['entry'].data.get('managed_dashboard') == path[1]]
         if len(matches) == 1:
             return get_active(hass, connection, {**msg, 'entry_id': matches[0]}, management=management)
     if len(allowed) == 1:

@@ -59,13 +59,17 @@ async def main():
         address_patch.start()
         network_patch = patch('custom_components.kiosk_phone_intercom.config_flow.async_available_networks', new_callable=AsyncMock, return_value={'test-network': {'address':'127.0.0.1', 'label':'Loopback test'}, 'other-network': {'address':'127.0.0.1', 'label':'Other network'}})
         network_patch.start()
+        notification_flow_patch = patch('custom_components.kiosk_phone_intercom.config_flow.mobile_notify_target', return_value=('entity-test', 'mobile_app_test'))
+        notification_flow_patch.start()
+        notification_send_patch = patch('custom_components.kiosk_phone_intercom.mobile_notify_target', return_value=('entity-test', 'mobile_app_test'))
+        notification_send_patch.start()
         assert await async_setup_component(hass, 'config', {})
         user = await hass.auth.async_create_user('Test user', group_ids=[GROUP_ID_ADMIN])
         await hass.async_start()
         refresh = await hass.auth.async_create_refresh_token(user, client_id='http://localhost/')
         access = hass.auth.async_create_access_token(refresh)
         info = {'network':'test-network', 'key':KEY,
-                'notify_service':'mobile_app_test', 'port':bridge_port,
+                'notify_entity':'notify.test_phone', 'port':bridge_port,
                 'display_name':'Test Phone', 'user_id':user.id}
         # The real UI uses this REST endpoint; its flow context does not include a user_id.
         async with ClientSession(headers={'Authorization': 'Bearer '+access}) as admin:
@@ -98,10 +102,11 @@ async def main():
         assert entry.title == 'Test Phone'
         assert entry.data['user_id'] == user.id
         assert entry.data['managed_dashboard'] == 'kiosk-phone-intercom-2', entry.data
-        assert entry.data['dashboard_path'] == '/' + entry.data['managed_dashboard'] + '/call'
+        assert entry.data['dashboard_path'] == '/' + entry.data['managed_dashboard'] + '/phone-' + entry.entry_id.lower()
         from homeassistant.components.lovelace.const import LOVELACE_DATA
         dashboard = hass.data[LOVELACE_DATA].dashboards[entry.data['managed_dashboard']]
         dash_config = await dashboard.async_load(False)
+        assert dash_config['views'][0]['visible'] == [{'user': user.id}]
         assert dash_config['views'][0]['cards'][0] == {'type': 'custom:kiosk-phone-intercom-card', 'entry_id': entry.entry_id}
         existing = hass.data[LOVELACE_DATA].dashboards['kiosk-phone-intercom']
         assert (await existing.async_load(False))['views'][0]['title'] == 'Existing view'
@@ -297,6 +302,7 @@ async def main():
             assert entry.data['key'] == KEY and entry.data['user_id'] == user.id
             assert hass.data['kiosk_phone_intercom']['entries'][entry.entry_id]['bridge'].local_ip == '127.0.0.1'
             assert entry.data['managed_dashboard'] == 'kiosk-phone-intercom-3'
+            shared_dashboard = hass.data[LOVELACE_DATA].dashboards[entry.data['managed_dashboard']]
             assert (await existing.async_load(False))['views'][0]['title'] == 'Existing view'
             assert (await dashboard.async_load(False))['views'][0]['title'] == 'User edited'
             # Add a second phone with the same HA user and verify real WS routing.
@@ -313,7 +319,12 @@ async def main():
             await hass.async_block_till_done()
             second = next(e for e in hass.config_entries.async_entries('kiosk_phone_intercom') if e.entry_id != entry.entry_id)
             assert second.state.value == 'loaded'
-            assert second.data['managed_dashboard'] != entry.data['managed_dashboard']
+            assert second.data['managed_dashboard'] == entry.data['managed_dashboard']
+            second_config = await shared_dashboard.async_load(False)
+            second_view = next(view for view in second_config['views'] if any(card.get('entry_id') == second.entry_id for card in view.get('cards', [])))
+            assert second_view['visible'] == [{'user': user.id}]
+            assert second.data['dashboard_path'] == f'/{second.data["managed_dashboard"]}/{second_view["path"]}'
+            assert (await dashboard.async_load(False))['views'][0]['title'] == 'User edited'
             async with ClientSession() as session:
                 async with session.ws_connect(f'http://127.0.0.1:{ha_port}/api/websocket') as ws:
                     await ws.receive_json(); await ws.send_json({'type':'auth','access_token':access})
@@ -334,6 +345,8 @@ async def main():
             await kiosk_advertiser.stop()
             await runner.cleanup()
             await hass.async_stop(force=True)
+            notification_flow_patch.stop()
+            notification_send_patch.stop()
             network_patch.stop()
             address_patch.stop()
             await test_zc.ha_async_close()
