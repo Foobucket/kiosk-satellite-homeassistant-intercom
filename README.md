@@ -14,6 +14,19 @@ An audio-only Home Assistant integration that advertises a virtual kiosk for Kio
 
 Dashboard creation happens once per integration entry; after creation you may edit the dashboard and the integration will not overwrite your edits. It also does not recreate a dashboard that you deliberately delete. If automatic setup cannot complete (for example, your Lovelace resources are managed in YAML), Home Assistant shows a **Phone Intercom setup** notification and records the error in its logs. See **Manual dashboard fallback** below. Existing dashboards/resources are not removed when the integration is unloaded or uninstalled.
 
+## Multiple phones
+
+Add the integration again for each phone. Give each configuration a distinct virtual name, the phone's Companion notification service, and its authorized HA user. Phones may use the same HA user and shared intercom key. Each listener on the same HA address needs a different TCP port; setup suggests the next unused port. Allow each chosen port on the local network. Each phone gets its own virtual kiosk, call state, notifications and dashboard. Open that phone's dashboard in its Companion app. Existing managed dashboards and their edits are preserved when upgrading.
+
+A manually placed card can select its phone explicitly using the configuration entry ID:
+
+```yaml
+type: custom:kiosk-phone-intercom-card
+entry_id: YOUR_CONFIG_ENTRY_ID
+```
+
+The ID is the entry identifier in Home Assistant's configuration-entry storage (`.storage/core.config_entries`); do not edit that file. A card without `entry_id` automatically selects its managed dashboard's phone, or the only phone authorized for the signed-in user. If several phones share that user and the card is on a different dashboard, set `entry_id` to avoid ambiguity. When automatic dashboard creation fails for multiple entries, the default notification link is shared; set up the matching dashboard or open the appropriate card manually.
+
 ## Virtual-kiosk management page
 
 On your LAN, select the virtual phone from the kiosk management page's device dropdown. Its existing LAN address redirects to a small Home Assistant management page. Sign in if prompted; the phone's configured HA user and HA administrators can view it. The dropdown at the top left lists the virtual phone and currently discovered kiosks. Select a kiosk to open that kiosk's own management page; it may ask for its own credentials. The page uses Kiosk Satellite’s original logo, stylesheet, font and theme palette, and also links to your Phone Intercom dashboard. Click the theme icon at the bottom left to cycle through **Light**, **Dark**, and **Auto** (follow your browser’s system theme). Your choice is remembered in the browser on the Home Assistant origin; it does not change the separate theme preference saved by each kiosk’s management page. It does not expose phone battery, camera, or other kiosk features.
@@ -37,7 +50,7 @@ The current audio remains uncompressed 16 kHz mono PCM: roughly 256 kbit/s in ea
 - Discovery checks each kiosk’s public identity endpoint. If a kiosk advertises an HTTPS remote-admin endpoint, the identity-only probe accepts self-signed certificates without certificate validation; this public probe carries no key or authentication token. The intercom call itself still uses the unencrypted LAN leg described above.
 - The phone uses the existing authenticated HA WebSocket over your HA HTTPS connection. The one HA user selected during setup is the only user authorized for the card and calls; that user and HA administrators can view the management page. The shared intercom key is stored in HA configuration-entry storage; protect HA backups and administrator accounts.
 - Keep the Companion app in the foreground with the card visible and phone unlocked. Backgrounding, locking, leaving the view, or losing the connection ends or may interrupt a call. Notifications and action delivery are not guaranteed. This is not a native incoming-call screen or background phone service.
-- One virtual phone endpoint, one HA user and one concurrent call; audio only. No video, broadcast, per-kiosk keys, TLS on the kiosk leg, or options editor. To change setup values, remove and re-add the integration. The audio resampler is simple; latency, echo and device routing need real-device testing.
+- Each configured phone has one authorized HA user and supports one concurrent call; audio only. No video, broadcast, per-kiosk keys, TLS on the kiosk leg, or options editor. To change setup values, remove and re-add the integration. The audio resampler is simple; latency, echo and device routing need real-device testing.
 - The ring timeout is 35 seconds, audio connection timeout is 10 seconds after answer, and maximum connected call is 10 minutes. A stale notification may remain after a call, but its decline action is tied to the old call and cannot decline a new one. The notification's Decline works only when the event carries the configured HA user's identity; otherwise use the card.
 
 ## New installation
@@ -62,7 +75,7 @@ If automatic provisioning fails, inspect the Home Assistant logs and the persist
 type: custom:kiosk-phone-intercom-card
 ```
 
-For a new entry whose dashboard was not created, notifications fall back to `/lovelace/intercom`; create a view at that path. For an upgraded 0.1.x entry, the previously configured dashboard path remains the fallback. Refresh Companion. To retry automatic creation after correcting the resource configuration, reload the integration. Once an automatically created dashboard has been recorded, it is not regenerated or overwritten.
+For a manual card, include `entry_id` as described under **Multiple phones** if the account has multiple phone entries. For a new entry whose dashboard was not created, notifications fall back to `/lovelace/intercom`; create a view at that path. For an upgraded 0.1.x entry, the previously configured dashboard path remains the fallback. Refresh Companion. To retry automatic creation after correcting the resource configuration, reload the integration. Once an automatically created dashboard has been recorded, it is not regenerated or overwritten.
 
 ## Troubleshooting
 

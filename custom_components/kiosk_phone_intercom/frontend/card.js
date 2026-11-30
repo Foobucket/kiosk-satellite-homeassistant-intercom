@@ -17,7 +17,10 @@ class KioskPhoneIntercomCard extends HTMLElement {
     this._onVisibility = () => { if (document.hidden && this._audio) this._hangup(); };
     this._render();
   }
-  setConfig() {}
+  setConfig(config) { this._entryId = config.entry_id; }
+  _target() {
+    return this._entryId ? {entry_id: this._entryId} : {dashboard_path: window.location.pathname};
+  }
   getCardSize() { return 3; }
   set hass(value) { this._hass = value; this._subscribe(); }
   connectedCallback() { document.addEventListener('visibilitychange', this._onVisibility); window.addEventListener('blur', this._onBlur); this._subscribe(); }
@@ -32,7 +35,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
     if (!this.isConnected || !this._hass || this._sub || this._subscribing) return;
     this._subscribing = true;
     try {
-      const unsub = await this._hass.connection.subscribeMessage(event => this._event(event), {type:'kiosk_phone_intercom/subscribe'});
+      const unsub = await this._hass.connection.subscribeMessage(event => this._event(event), {type:'kiosk_phone_intercom/subscribe', ...this._target()});
       if (!this.isConnected) unsub(); else this._sub = unsub;
     } catch(e) { this._error = `Intercom unavailable: ${e.message || e}`; this._render(); }
     finally { this._subscribing = false; }
@@ -119,7 +122,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
     const callId = this._callId;
     this._talkQueue = this._talkQueue.catch(() => {}).then(() => {
       if (this._state === 'in_call' && this._callId === callId)
-        return this._hass.callWS({type:'kiosk_phone_intercom/talk', on, segment:epoch}).then(() => {
+        return this._hass.callWS({type:'kiosk_phone_intercom/talk', ...this._target(), on, segment:epoch}).then(() => {
           if (on && this._talking && this._talkEpoch === epoch && this._state === 'in_call' && this._callId === callId) {
             this._talkReady = true;
             this._flushAudio();
@@ -136,7 +139,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
   }
   async _act(action) {
     this._busy = true; this._error = ''; this._render();
-    try { await this._hass.callWS({type:'kiosk_phone_intercom/action', action}); }
+    try { await this._hass.callWS({type:'kiosk_phone_intercom/action', ...this._target(), action}); }
     catch(e) { this._error = e.message || String(e); }
     finally { this._busy = false; this._render(); }
   }
@@ -144,7 +147,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
     this._busy = true; this._error = ''; this._render();
     try {
       await this._prepareAudio('ringing');
-      await this._hass.callWS({type:'kiosk_phone_intercom/action', action:'answer'});
+      await this._hass.callWS({type:'kiosk_phone_intercom/action', ...this._target(), action:'answer'});
     } catch(e) { this._error = e.message || String(e); this._closeAudio(); }
     finally { this._busy = false; this._render(); }
   }
@@ -170,7 +173,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
     this._busy = true; this._error = ''; this._render();
     try {
       await this._prepareAudio('idle');
-      await this._hass.callWS({type:'kiosk_phone_intercom/call', kiosk_id:kioskId});
+      await this._hass.callWS({type:'kiosk_phone_intercom/call', ...this._target(), kiosk_id:kioskId});
     } catch(e) { this._error = e.message || String(e); this._closeAudio(); }
     finally { this._busy = false; this._render(); }
   }
@@ -202,7 +205,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
       const generation = this._audioGeneration, callId = this._callId, started = performance.now();
       this._inflight++;
       let request;
-      try { request = this._hass.callWS({type:'kiosk_phone_intercom/audio', pcm, segment}); }
+      try { request = this._hass.callWS({type:'kiosk_phone_intercom/audio', ...this._target(), pcm, segment}); }
       catch (error) { request = Promise.reject(error); }
       Promise.resolve(request).then(() => {
         if (generation !== this._audioGeneration || callId !== this._callId) return;

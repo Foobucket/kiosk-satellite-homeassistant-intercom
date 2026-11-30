@@ -52,13 +52,13 @@ async def ensure_dashboard(hass, entry):
     while path in used or frontend.async_panel_exists(hass, path):
         path = f'{base}-{suffix}'
         suffix += 1
-    item = await collection.async_create_item({'url_path': path, 'title': 'Phone Intercom',
+    item = await collection.async_create_item({'url_path': path, 'title': f"Phone Intercom - {entry.data['display_name']}",
                                                 'icon': 'mdi:phone-in-talk', 'show_in_sidebar': True,
                                                 'require_admin': False})
     try:
         dash = hass.data[LOVELACE_DATA].dashboards[path]
         await dash.async_save({'views': [{'title': 'Intercom', 'path': 'call',
-                                          'cards': [{'type': 'custom:kiosk-phone-intercom-card'}]}]})
+                                          'cards': [{'type': 'custom:kiosk-phone-intercom-card', 'entry_id': entry.entry_id}]}]})
     except Exception:
         await collection.async_delete_item(item['id'])
         raise

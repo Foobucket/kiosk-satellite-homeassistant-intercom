@@ -48,7 +48,8 @@ class KioskPhoneManagement extends HTMLElement {
     if (!this.isConnected || !this._hass || this._loading) return;
     this._loading = true;
     try {
-      const data = await this._hass.callWS({type:'kiosk_phone_intercom/management'});
+      const entryId = new URLSearchParams(window.location.search).get('entry_id');
+      const data = await this._hass.callWS({type:'kiosk_phone_intercom/management', ...(entryId ? {entry_id:entryId} : {})});
       if (!this.isConnected) return;
       this._data = data;
       this._error = '';

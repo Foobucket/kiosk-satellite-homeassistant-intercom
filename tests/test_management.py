@@ -33,7 +33,7 @@ def test_management_authorizes_only_selected_user_or_admin():
     discovery=SimpleNamespace(management_snapshot=lambda:[{'name':'Kitchen','origin':'http://192.168.1.2:2324'}])
     bridge=SimpleNamespace(display_name='Nate phone', snapshot=lambda:{'state':'idle'})
     entry=SimpleNamespace(data={'user_id':'selected','dashboard_path':'/lovelace/intercom'})
-    hass=SimpleNamespace(data={'kiosk_phone_intercom':{'active':{'entry':entry,'bridge':bridge,'discovery':discovery}}})
+    hass=SimpleNamespace(data={'kiosk_phone_intercom':{'entries':{'first':{'entry':entry,'bridge':bridge,'discovery':discovery}}}})
     other=Connection('other');other.user.is_admin=False
     ws_management(hass,other,{'id':1});assert other.errors[0][1]=='unauthorized'
     selected=Connection('selected');selected.user.is_admin=False
@@ -45,9 +45,24 @@ def test_management_authorizes_only_selected_user_or_admin():
 def test_redirect_target_uses_local_ha_config_not_request_host():
     hass=SimpleNamespace(data={'kiosk_phone_intercom':{'management_panel_available':True}},
         config=SimpleNamespace(internal_url='https://home.local:8443',api=SimpleNamespace(use_ssl=False,port=8123)))
-    entry=SimpleNamespace(data={'local_ip':'192.168.1.5'})
-    assert management_target(hass,entry)==f'https://home.local:8443/{MANAGEMENT_PATH}'
+    entry=SimpleNamespace(entry_id='first', data={'local_ip':'192.168.1.5'})
+    assert management_target(hass,entry)==f'https://home.local:8443/{MANAGEMENT_PATH}?entry_id=first'
     hass.config.internal_url=None
-    assert management_target(hass,entry)==f'http://192.168.1.5:8123/{MANAGEMENT_PATH}'
+    assert management_target(hass,entry)==f'http://192.168.1.5:8123/{MANAGEMENT_PATH}?entry_id=first'
     hass.data['kiosk_phone_intercom']['management_panel_available']=False
     assert management_target(hass,entry) is None
+
+
+def test_management_targets_selected_phone_and_admin_can_view_it():
+    def active(user, name):
+        return {'entry': SimpleNamespace(data={'user_id': user}),
+                'bridge': SimpleNamespace(display_name=name, snapshot=lambda: {'state': 'idle'}),
+                'discovery': SimpleNamespace(management_snapshot=lambda: [])}
+    hass = SimpleNamespace(data={'kiosk_phone_intercom': {'entries': {
+        'first': active('a', 'First'), 'second': active('b', 'Second')}}})
+    admin = Connection('admin'); admin.user.is_admin = True
+    ws_management(hass, admin, {'id': 1, 'entry_id': 'second'})
+    assert admin.results[-1][1]['name'] == 'Second'
+    user = Connection('a'); user.user.is_admin = False
+    ws_management(hass, user, {'id': 2, 'entry_id': 'second'})
+    assert user.errors[-1][1] == 'unauthorized'

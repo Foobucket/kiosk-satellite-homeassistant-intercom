@@ -88,14 +88,14 @@ async def main():
                 assert response.status == 200 and result['type'] == 'create_entry', result
         await hass.async_block_till_done()
         entry = hass.config_entries.async_entries('kiosk_phone_intercom')[0]
-        assert entry.title == 'Kiosk Satellite HomeAssistant Intercom'
+        assert entry.title == 'Test Phone'
         assert entry.data['user_id'] == user.id
         assert entry.data['managed_dashboard'] == 'kiosk-phone-intercom-2', entry.data
         assert entry.data['dashboard_path'] == '/' + entry.data['managed_dashboard'] + '/call'
         from homeassistant.components.lovelace.const import LOVELACE_DATA
         dashboard = hass.data[LOVELACE_DATA].dashboards[entry.data['managed_dashboard']]
         dash_config = await dashboard.async_load(False)
-        assert dash_config['views'][0]['cards'][0]['type'] == 'custom:kiosk-phone-intercom-card'
+        assert dash_config['views'][0]['cards'][0] == {'type': 'custom:kiosk-phone-intercom-card', 'entry_id': entry.entry_id}
         existing = hass.data[LOVELACE_DATA].dashboards['kiosk-phone-intercom']
         assert (await existing.async_load(False))['views'][0]['title'] == 'Existing view'
         dash_config['views'][0]['title'] = 'User edited'
@@ -106,7 +106,7 @@ async def main():
         assert (await existing.async_load(False))['views'][0]['title'] == 'Existing view'
         assert any(item.get('url') == '/kiosk_phone_intercom/card.js' for item in hass.data[LOVELACE_DATA].resources.async_items())
         assert entry.state.value == 'loaded', entry.state
-        bridge = hass.data['kiosk_phone_intercom']['active']['bridge']
+        bridge = hass.data['kiosk_phone_intercom']['entries'][entry.entry_id]['bridge']
         notifications = []
         async def fake_notify(service): notifications.append(service.data)
         hass.services.async_register('notify', 'mobile_app_test', fake_notify)
@@ -154,7 +154,7 @@ async def main():
                 # its response contains neither the key nor management data.
                 async with session.get(f'http://127.0.0.1:{bridge_port}/#intercom', allow_redirects=False) as landing:
                     assert landing.status == 302
-                    assert landing.headers['Location'] == f'http://127.0.0.1:{ha_port}/kiosk-phone-intercom-manage#virtual-kiosk'
+                    assert landing.headers['Location'] == f'http://127.0.0.1:{ha_port}/kiosk-phone-intercom-manage?entry_id={entry.entry_id}#virtual-kiosk'
                     assert KEY not in await landing.text()
                 async with session.get(f'http://127.0.0.1:{ha_port}/kiosk-phone-intercom-manage') as page:
                     assert page.status == 200
@@ -277,7 +277,36 @@ async def main():
             assert entry.data['managed_dashboard'] == 'kiosk-phone-intercom-3'
             assert (await existing.async_load(False))['views'][0]['title'] == 'Existing view'
             assert (await dashboard.async_load(False))['views'][0]['title'] == 'User edited'
-            print('PASS: REST setup, auto dashboard/resource, existing dashboard preservation, legacy upgrade, HA WebSocket, mock notification, mDNS discovery, LAN-to-panel redirect, management assets and authenticated switcher, calls and pipelined audio')
+            # Add a second phone with the same HA user and verify real WS routing.
+            second_info = {**info, 'port': free_port(), 'display_name': 'Second Phone'}
+            async with ClientSession(headers={'Authorization': 'Bearer '+access}) as admin:
+                async with admin.post(f'http://127.0.0.1:{ha_port}/api/config/config_entries/flow',
+                                      json={'handler':'kiosk_phone_intercom'}) as response:
+                    second_flow = await response.json()
+                    assert second_flow['type'] == 'form', second_flow
+                async with admin.post(f'http://127.0.0.1:{ha_port}/api/config/config_entries/flow/{second_flow["flow_id"]}',
+                                      json=second_info) as response:
+                    result = await response.json()
+                    assert result['type'] == 'create_entry', result
+            await hass.async_block_till_done()
+            second = next(e for e in hass.config_entries.async_entries('kiosk_phone_intercom') if e.entry_id != entry.entry_id)
+            assert second.state.value == 'loaded'
+            assert second.data['managed_dashboard'] != entry.data['managed_dashboard']
+            async with ClientSession() as session:
+                async with session.ws_connect(f'http://127.0.0.1:{ha_port}/api/websocket') as ws:
+                    await ws.receive_json(); await ws.send_json({'type':'auth','access_token':access})
+                    assert (await ws.receive_json())['type'] == 'auth_ok'
+                    await ws.send_json({'id':1, 'type':'kiosk_phone_intercom/subscribe', 'entry_id':second.entry_id})
+                    assert (await next_matching(ws, lambda x:x.get('id') == 1 and x.get('type') == 'result'))['success']
+                    await ws.send_json({'id':2, 'type':'kiosk_phone_intercom/management', 'entry_id':second.entry_id})
+                    result = await next_matching(ws, lambda x:x.get('id') == 2 and x.get('type') == 'result')
+                    assert result['success'] and result['result']['name'] == 'Second Phone', result
+                    await ws.send_json({'id':3, 'type':'kiosk_phone_intercom/subscribe'})
+                    result = await next_matching(ws, lambda x:x.get('id') == 3 and x.get('type') == 'result')
+                    assert not result['success'] and result['error']['code'] == 'entry_required', result
+            assert await hass.config_entries.async_unload(second.entry_id)
+            assert entry.entry_id in hass.data['kiosk_phone_intercom']['entries']
+            print('PASS: setup, dashboard preservation, upgrade, multiple phone routing and unloading, calls and audio')
         finally:
             await hass.config_entries.async_unload(entry.entry_id)
             await kiosk_advertiser.stop()

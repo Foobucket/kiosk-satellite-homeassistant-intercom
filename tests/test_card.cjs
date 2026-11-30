@@ -20,18 +20,21 @@ const { JSDOM } = require('jsdom');
   }
   w.AudioContext = FakeAudioContext;
   w.eval(fs.readFileSync('custom_components/kiosk_phone_intercom/frontend/card.js','utf8'));
-  let onEvent; const messages=[];
+  let onEvent, subscription; const messages=[];
   const hass = {
-    connection:{subscribeMessage: async (cb) => {onEvent=cb; return ()=>{};}},
+    connection:{subscribeMessage: async (cb, msg) => {subscription=msg; onEvent=cb; return ()=>{};}},
     callWS: async msg => {messages.push(msg);}
   };
   const card=w.document.createElement('kiosk-phone-intercom-card');
+  card.setConfig({entry_id:'phone-entry'});
   w.document.body.appendChild(card); card.hass=hass;
   await new Promise(r=>setTimeout(r,0));
+  assert.equal(subscription.entry_id, 'phone-entry');
   onEvent({type:'state',state:'ringing',caller:'Kitchen'});
   assert.match(card.shadowRoot.textContent,/Kitchen is calling/);
   await card._answer();
   assert.equal(messages[0].action,'answer');
+  assert.equal(messages[0].entry_id,'phone-entry');
   onEvent({type:'state',state:'in_call',caller:'Kitchen',call_id:'call1'});
   const audioEvent = {inputBuffer:{getChannelData:()=>new Float32Array(4096).fill(.5)}};
   captured.onaudioprocess(audioEvent);

@@ -18,10 +18,8 @@
       "invalid_ip": "Enter a valid IPv4 address for Home Assistant.",
       "invalid_notify": "Enter a mobile_app_ notification service name without notify.",
       "invalid_key": "Enter the shared key.",
-      "invalid_user": "Choose an active Home Assistant user."
-    },
-    "abort": {
-      "single_instance_allowed": "This prototype supports one configured kiosk."
+      "invalid_user": "Choose an active Home Assistant user.",
+      "port_in_use": "Another phone is already using this address and port."
     }
   }
 }

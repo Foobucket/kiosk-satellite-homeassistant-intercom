@@ -1,8 +1,8 @@
 """Experimental kiosk intercom bridge for one authorized HA user."""
 from contextlib import suppress
 import logging
-import secrets
 from pathlib import Path
+from urllib.parse import urlencode
 
 import probatio
 from homeassistant.components import websocket_api, persistent_notification, frontend, panel_custom
@@ -58,7 +58,7 @@ def management_target(hass, entry):
     else:
         api = hass.config.api
         origin = safe_admin_origin(f'{"https" if api.use_ssl else "http"}://{entry.data["local_ip"]}:{api.port}') if api else ''
-    return f'{origin}/{MANAGEMENT_PATH}' if origin else None
+    return f'{origin}/{MANAGEMENT_PATH}?{urlencode({"entry_id": entry.entry_id})}' if origin else None
 
 
 async def async_setup_entry(hass, entry):
@@ -87,7 +87,7 @@ async def async_setup_entry(hass, entry):
     async def notify(call):
         await hass.services.async_call('notify', d['notify_service'], {
             'title': 'Intercom call', 'message': f'{call.name} is calling',
-            'data': {'tag': 'kiosk-phone-intercom', 'clickAction': d.get('dashboard_path', '/lovelace/intercom'),
+            'data': {'tag': f'kiosk-phone-intercom-{entry.entry_id}', 'clickAction': d.get('dashboard_path', '/lovelace/intercom'),
                      'actions': [{'action': 'URI', 'title': 'Open', 'uri': d.get('dashboard_path', '/lovelace/intercom')},
                                  {'action': call.action, 'title': 'Decline', 'authenticationRequired': True}]}
         }, blocking=True)
@@ -123,13 +123,13 @@ async def async_setup_entry(hass, entry):
             hass.async_create_task(bridge.end(notify_peer=True, expected=c))
 
     remove_listener = hass.bus.async_listen('mobile_app_notification_action', on_notification)
-    hass.data[DOMAIN]['active'] = {'bridge': bridge, 'subscribers': subscribers, 'entry': entry,
+    hass.data[DOMAIN].setdefault('entries', {})[entry.entry_id] = {'bridge': bridge, 'subscribers': subscribers, 'entry': entry,
                                     'announcer': announcer, 'discovery': discovery, 'remove_listener': remove_listener}
     return True
 
 
 async def async_unload_entry(hass, entry):
-    active = hass.data[DOMAIN].pop('active', None)
+    active = hass.data[DOMAIN].get('entries', {}).pop(entry.entry_id, None)
     if active:
         active['remove_listener']()
         await active['announcer'].stop()
@@ -138,18 +138,39 @@ async def async_unload_entry(hass, entry):
     return True
 
 
-def get_active(hass, connection, msg):
-    active = hass.data.get(DOMAIN, {}).get('active')
-    if not active:
-        connection.send_error(msg['id'], 'not_ready', 'Integration is not configured')
-        return None
-    if connection.user.id != active['entry'].data['user_id']:
-        connection.send_error(msg['id'], 'unauthorized', 'This user is not authorized for intercom')
-        return None
-    return active
+def get_active(hass, connection, msg, *, management=False):
+    """Resolve an entry and enforce its user authorization."""
+    entries = hass.data.get(DOMAIN, {}).get('entries', {})
+    entry_id = msg.get('entry_id')
+    if entry_id:
+        active = entries.get(entry_id)
+        if not active:
+            connection.send_error(msg['id'], 'not_ready', 'Phone configuration is not available')
+            return None
+        if connection.user.id != active['entry'].data['user_id'] and not (management and connection.user.is_admin):
+            connection.send_error(msg['id'], 'unauthorized', 'This user is not authorized for this phone')
+            return None
+        return active
+    allowed = [active for active in entries.values()
+               if connection.user.id == active['entry'].data['user_id'] or (management and connection.user.is_admin)]
+    path = msg.get('dashboard_path', '').split('/')
+    if len(path) > 1 and path[1]:
+        matches = [key for key, active in entries.items() if active['entry'].data.get('managed_dashboard') == path[1]]
+        if len(matches) == 1:
+            return get_active(hass, connection, {**msg, 'entry_id': matches[0]}, management=management)
+    if len(allowed) == 1:
+        return allowed[0]
+    if not entries:
+        code, message = 'not_ready', 'Integration is not configured'
+    elif not allowed:
+        code, message = 'unauthorized', 'This user is not authorized for intercom'
+    else:
+        code, message = 'entry_required', 'Select a phone configuration for this card'
+    connection.send_error(msg['id'], code, message)
+    return None
 
 
-@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/subscribe'})
+@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/subscribe', probatio.Optional('entry_id'): str, probatio.Optional('dashboard_path'): str})
 @callback
 def ws_subscribe(hass, connection, msg):
     active = get_active(hass, connection, msg)
@@ -174,7 +195,7 @@ def ws_subscribe(hass, connection, msg):
     connection.send_event(message_id, {'type': 'state', **active['bridge'].snapshot()})
 
 
-@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/action', probatio.Required('action'): str})
+@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/action', probatio.Required('action'): str, probatio.Optional('entry_id'): str, probatio.Optional('dashboard_path'): str})
 @websocket_api.async_response
 async def ws_action(hass, connection, msg):
     active = get_active(hass, connection, msg)
@@ -197,7 +218,7 @@ async def ws_action(hass, connection, msg):
     connection.send_result(msg['id'])
 
 
-@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/audio', probatio.Required('pcm'): str, probatio.Optional('segment', default=0): int})
+@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/audio', probatio.Required('pcm'): str, probatio.Optional('segment', default=0): int, probatio.Optional('entry_id'): str, probatio.Optional('dashboard_path'): str})
 @websocket_api.async_response
 async def ws_audio(hass, connection, msg):
     active = get_active(hass, connection, msg)
@@ -211,7 +232,7 @@ async def ws_audio(hass, connection, msg):
     connection.send_result(msg['id'])
 
 
-@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/talk', probatio.Required('on'): bool, probatio.Optional('segment', default=0): int})
+@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/talk', probatio.Required('on'): bool, probatio.Optional('segment', default=0): int, probatio.Optional('entry_id'): str, probatio.Optional('dashboard_path'): str})
 @websocket_api.async_response
 async def ws_talk(hass, connection, msg):
     active = get_active(hass, connection, msg)
@@ -225,7 +246,7 @@ async def ws_talk(hass, connection, msg):
     connection.send_result(msg['id'])
 
 
-@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/call', probatio.Required('kiosk_id'): str})
+@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/call', probatio.Required('kiosk_id'): str, probatio.Optional('entry_id'): str, probatio.Optional('dashboard_path'): str})
 @websocket_api.async_response
 async def ws_call(hass, connection, msg):
     active = get_active(hass, connection, msg)
@@ -242,15 +263,11 @@ async def ws_call(hass, connection, msg):
     connection.send_result(msg['id'])
 
 
-@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/management'})
+@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/management', probatio.Optional('entry_id'): str})
 @callback
 def ws_management(hass, connection, msg):
-    active = hass.data.get(DOMAIN, {}).get('active')
+    active = get_active(hass, connection, msg, management=True)
     if not active:
-        connection.send_error(msg['id'], 'not_ready', 'Integration is not configured')
-        return
-    if connection.user.id != active['entry'].data['user_id'] and not connection.user.is_admin:
-        connection.send_error(msg['id'], 'unauthorized', 'This user is not authorized for virtual kiosk management')
         return
     bridge = active['bridge']
     path = active['entry'].data.get('dashboard_path', '/lovelace/intercom')

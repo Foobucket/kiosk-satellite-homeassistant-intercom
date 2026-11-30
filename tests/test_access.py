@@ -19,7 +19,7 @@ class Bridge:
 def env():
     bridge = Bridge()
     active = {'entry':SimpleNamespace(data={'user_id':'allowed'}), 'bridge':bridge, 'subscribers':{}}
-    hass = SimpleNamespace(data={'kiosk_phone_intercom':{'active':active}})
+    hass = SimpleNamespace(data={'kiosk_phone_intercom':{'entries':{'first':active}}})
     return hass, bridge, active
 
 async def test_unauthorized_cannot_subscribe_or_control(env):
@@ -50,3 +50,42 @@ async def test_authorized_user_must_subscribe_and_can_answer(env):
     bridge.place_call.assert_awaited_once_with(conn, 'kitchen')
     conn.subscriptions[2]()
     assert not active['subscribers']
+
+
+async def test_multiple_phones_route_independently_and_enforce_authorization(env):
+    hass, first_bridge, first = env
+    second_bridge = Bridge()
+    second = {'entry': SimpleNamespace(data={'user_id': 'allowed', 'managed_dashboard': 'phone-two'}),
+              'bridge': second_bridge, 'subscribers': {}}
+    first['entry'].data['managed_dashboard'] = 'phone-one'
+    hass.data['kiosk_phone_intercom']['entries']['second'] = second
+    conn = Connection('allowed')
+    ws_subscribe(hass, conn, {'id': 1, 'entry_id': 'first'})
+    ws_subscribe(hass, conn, {'id': 2, 'entry_id': 'second'})
+    await ws_action.__wrapped__(hass, conn, {'id': 3, 'entry_id': 'second', 'action': 'answer'})
+    second_bridge.answer.assert_awaited_once_with(conn)
+    first_bridge.answer.assert_not_awaited()
+    conn.subscriptions[1]()
+    assert conn not in first['subscribers'] and conn in second['subscribers']
+    ws_subscribe(hass, conn, {'id': 4})
+    assert conn.errors[-1][1] == 'entry_required'
+    ws_subscribe(hass, conn, {'id': 5, 'dashboard_path': '/phone-one/call'})
+    assert conn in first['subscribers']
+    other = Connection('other')
+    ws_subscribe(hass, other, {'id': 6, 'entry_id': 'second'})
+    assert other.errors[-1][1] == 'unauthorized'
+    ws_subscribe(hass, conn, {'id': 7, 'entry_id': 'missing'})
+    assert conn.errors[-1][1] == 'not_ready'
+
+
+async def test_unloading_one_entry_keeps_the_other(env):
+    from custom_components.kiosk_phone_intercom import async_unload_entry
+    hass, _, first = env
+    for key in ('announcer', 'discovery', 'bridge'):
+        first[key] = SimpleNamespace(stop=AsyncMock())
+    first['remove_listener'] = lambda: None
+    second = {'entry': SimpleNamespace(data={'user_id': 'allowed'})}
+    hass.data['kiosk_phone_intercom']['entries']['second'] = second
+    await async_unload_entry(hass, SimpleNamespace(entry_id='first'))
+    assert hass.data['kiosk_phone_intercom']['entries'] == {'second': second}
+    first['bridge'].stop.assert_awaited_once()

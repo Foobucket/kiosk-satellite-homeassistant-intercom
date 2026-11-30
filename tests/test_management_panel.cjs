@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const { JSDOM } = require('jsdom');
 
 (async () => {
-  const dom = new JSDOM('<!doctype html><html><body></body></html>', {url:'https://ha.example/', runScripts:'outside-only'});
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', {url:'https://ha.example/kiosk-phone-intercom-manage?entry_id=phone-two', runScripts:'outside-only'});
   const w = dom.window;
   const listeners = new Set();
   const media = {matches:false, addEventListener:(_,fn)=>listeners.add(fn), removeEventListener:(_,fn)=>listeners.delete(fn)};
@@ -23,6 +23,7 @@ const { JSDOM } = require('jsdom');
   w.document.body.appendChild(panel);
   await new Promise(r=>setTimeout(r,0));
   assert.equal(messages[0].type,'kiosk_phone_intercom/management');
+  assert.equal(messages[0].entry_id,'phone-two');
   assert.equal(panel.dataset.theme,'light');
   panel.shadowRoot.querySelector('.theme-button').click();
   assert.equal(panel.dataset.theme,'dark');
