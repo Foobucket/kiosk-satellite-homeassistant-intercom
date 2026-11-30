@@ -61,3 +61,12 @@ The intercom carries audio only. It is not a background calling service, and not
 ## About Kiosk Satellite
 
 [Kiosk Satellite](https://github.com/jxlarrea/kiosk-satellite) is the project that provides the kiosk intercom this integration connects to. This integration is a separate project and is not endorsed by the Kiosk Satellite author. Its virtual kiosk overview includes Kiosk Satellite's original visual assets; see the included license files for their terms.
+
+
+## License
+
+The original work in this project is available for noncommercial use and
+modification under [CC BY-NC-SA 4.0](LICENSE). Bundled Kiosk Satellite assets,
+Google Sans fonts, and other third-party material have separate terms; see
+[License information](LICENSE-INFO.md) and the
+[third-party notices](custom_components/kiosk_phone_intercom/THIRD-PARTY-NOTICES.md).
