@@ -1,6 +1,11 @@
 """Resolve a Companion notification entity to its actionable notify service."""
-from homeassistant.components.mobile_app.const import ATTR_WEBHOOK_ID, DATA_NOTIFY, DOMAIN as MOBILE_APP
 from homeassistant.helpers import entity_registry as er
+
+# The Mobile App integration's registry and notification data keys. Importing
+# its package merely for these constants loads its entire dependency tree.
+MOBILE_APP = 'mobile_app'
+ATTR_WEBHOOK_ID = 'webhook_id'
+DATA_NOTIFY = 'notify'
 
 
 def mobile_notify_target(hass, entity_id):

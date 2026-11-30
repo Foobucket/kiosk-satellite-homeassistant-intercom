@@ -8,7 +8,8 @@ const { JSDOM } = require('jsdom');
   const listeners = new Set();
   const media = {matches:false, addEventListener:(_,fn)=>listeners.add(fn), removeEventListener:(_,fn)=>listeners.delete(fn)};
   w.matchMedia = () => media;
-  w.eval(fs.readFileSync('custom_components/kiosk_phone_intercom/frontend/management.js','utf8'));
+  // Simulate a browser decoding a script without an explicit UTF-8 charset.
+  w.eval(fs.readFileSync('custom_components/kiosk_phone_intercom/frontend/management.js','latin1'));
   let response = {
     name:'Nate phone', state:'idle', dashboard_path:'/phone-intercom',
     kiosks:[
@@ -25,18 +26,24 @@ const { JSDOM } = require('jsdom');
   assert.equal(messages[0].type,'kiosk_phone_intercom/management');
   assert.equal(messages[0].entry_id,'phone-two');
   assert.equal(panel.dataset.theme,'light');
+  assert.ok(panel.shadowRoot.querySelector('.nav-icon path'));
+  assert.ok(panel.shadowRoot.querySelector('.chevron path'));
+  assert.ok(panel.shadowRoot.querySelector('.theme-button svg circle'));
   panel.shadowRoot.querySelector('.theme-button').click();
   assert.equal(panel.dataset.theme,'dark');
+  assert.ok(panel.shadowRoot.querySelector('.theme-button svg path'));
   assert.equal(w.localStorage.getItem('kiosk_phone_intercom_theme'),'dark');
   panel.shadowRoot.querySelector('.theme-button').click();
   assert.equal(panel.dataset.theme,'light','auto follows the light system');
+  assert.ok(panel.shadowRoot.querySelector('.theme-button svg circle'));
   media.matches=true; for(const listener of listeners) listener();
   assert.equal(panel.dataset.theme,'dark','auto follows a system theme change');
   panel.shadowRoot.querySelector('.theme-button').click();
   assert.equal(panel.dataset.theme,'light');
-  assert.match(panel.shadowRoot.querySelector('.mark').getAttribute('src'),/kiosk-satellite-mark\.svg$/);
+  assert.match(panel.shadowRoot.querySelector('.mark').getAttribute('src'),/\/kiosk_phone_intercom\/icon\.png$/);
   assert.match(panel.shadowRoot.textContent,/Nate phone/);
   assert.match(panel.shadowRoot.textContent,/Ready/);
+  assert.match(panel.shadowRoot.querySelector('.self .description').textContent,/This device · Virtual kiosk/);
   const rows=panel.shadowRoot.querySelectorAll('a.device');
   assert.equal(rows.length,2);
   assert.equal(rows[0].href,'http://192.168.1.20:8080/#dashboard');
@@ -47,6 +54,7 @@ const { JSDOM } = require('jsdom');
   for (const url of ['javascript:alert(1)','https://user:pass@host/','https://host/path','https://host/?x=1','//host']) assert.equal(panel._safeOrigin(url),'');
   panel.shadowRoot.querySelector('details').open=true;
   const stylesheet=panel.shadowRoot.querySelector('link[rel=stylesheet]');
+  assert.equal(stylesheet.getAttribute('href'),'/kiosk_phone_intercom/management.css');
   await panel._load();
   assert.equal(panel.shadowRoot.querySelector('link[rel=stylesheet]'),stylesheet,'refresh preserves the loaded stylesheet');
   assert.equal(panel.shadowRoot.querySelector('details').open,true,'refresh preserves open switcher');

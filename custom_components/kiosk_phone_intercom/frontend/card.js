@@ -56,7 +56,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
     const card = document.createElement('ha-card');
     card.innerHTML = `<style>.box{padding:20px} h2{margin:0 0 12px;font-size:1.2em} .status{margin:10px 0} .kiosk{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:8px 0}.kiosk small{display:block;opacity:.75} button{font:inherit;border:0;border-radius:8px;padding:10px 16px;margin:4px 8px 4px 0;background:var(--primary-color);color:var(--text-primary-color)} button.end{background:var(--error-color,#b3261e);color:white} button:disabled{opacity:.5} button.ptt{touch-action:none;user-select:none;-webkit-user-select:none;min-height:55px} button.ptt.active{background:var(--success-color,#16764a);color:white} .error{color:var(--error-color,#b3261e)}</style><div class="box"><h2>Phone intercom</h2><div class="status"></div><div class="buttons"></div><div class="error"></div></div>`;
     const status = card.querySelector('.status');
-    status.textContent = ({idle:'Waiting for a kiosk call.', ringing:`${this._caller || 'Kiosk'} is calling.`, calling:`Calling ${this._caller || 'kiosk'}…`, connecting:'Connecting audio…', in_call:'Call connected. Keep this screen open.'})[this._state] || this._state;
+    status.textContent = ({idle:'Waiting for a kiosk call.', ringing:`${this._caller || 'Kiosk'} is calling.`, calling:`Calling ${this._caller || 'kiosk'}\u2026`, connecting:'Connecting audio\u2026', in_call:'Call connected. Keep this screen open.'})[this._state] || this._state;
     card.querySelector('.error').textContent = this._error || this._reason || '';
     const box = card.querySelector('.box');
     const buttons = card.querySelector('.buttons');
@@ -64,8 +64,8 @@ class KioskPhoneIntercomCard extends HTMLElement {
     if (this._state === 'idle') {
       const roster = document.createElement('div');
       const heading = document.createElement('h3'); heading.textContent = 'Kiosks'; roster.append(heading);
-      if (!this._kiosks.length) { const empty = document.createElement('p'); empty.textContent = 'Looking for kiosks on the local network…'; roster.append(empty); }
-      const labels = {ready:'Ready', checking:'Checking…', off:'Intercom off', key:'Different intercom key', tls:'Encryption mismatch', dnd:'Do not disturb', unreachable:'Unreachable'};
+      if (!this._kiosks.length) { const empty = document.createElement('p'); empty.textContent = 'Looking for kiosks on the local network\u2026'; roster.append(empty); }
+      const labels = {ready:'Ready', checking:'Checking\u2026', off:'Intercom off', key:'Different intercom key', tls:'Encryption mismatch', dnd:'Do not disturb', unreachable:'Unreachable'};
       for (const kiosk of this._kiosks) {
         const row = document.createElement('div'); row.className = 'kiosk';
         const title = document.createElement('div'); title.textContent = kiosk.name || kiosk.id;
@@ -86,7 +86,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
       if (this._mode === 'ptt') {
         const ptt = document.createElement('button');
         ptt.className = 'ptt' + (this._talking ? ' active' : '');
-        ptt.textContent = this._talking ? 'Talking… release to listen' : 'Hold to talk';
+        ptt.textContent = this._talking ? 'Talking\u2026 release to listen' : 'Hold to talk';
         ptt.setAttribute('aria-label', 'Hold to talk, release to listen');
         ptt.onpointerdown = e => { if (e.button !== 0) return; e.preventDefault(); try { ptt.setPointerCapture(e.pointerId); } catch (_) {} this._setTalking(true); };
         ptt.onpointerup = e => { e.preventDefault(); this._setTalking(false); };
@@ -118,7 +118,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
     this._talkReady = false;
     if (!on) this._audioQueue.length = 0;
     const button = this.shadowRoot.querySelector('button.ptt');
-    if (button) { button.classList.toggle('active', on); button.textContent = on ? 'Talking… release to listen' : 'Hold to talk'; }
+    if (button) { button.classList.toggle('active', on); button.textContent = on ? 'Talking\u2026 release to listen' : 'Hold to talk'; }
     const callId = this._callId;
     this._talkQueue = this._talkQueue.catch(() => {}).then(() => {
       if (this._state === 'in_call' && this._callId === callId)

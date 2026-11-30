@@ -12,6 +12,7 @@ from homeassistant.components.network import MDNS_TARGET_IP, async_get_source_ip
 from homeassistant.components.zeroconf import async_get_async_instance
 from homeassistant.core import callback
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
+from homeassistant.helpers import config_validation as cv
 
 from .bridge import Bridge, LAN_NETWORKS
 from .const import DOMAIN, NAME
@@ -23,13 +24,15 @@ from .notifications import mobile_notify_target
 
 _LOGGER = logging.getLogger(__name__)
 MANAGEMENT_PATH = 'kiosk-phone-intercom-manage'
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
 async def async_setup(hass, config):
     await hass.http.async_register_static_paths([
         StaticPathConfig('/kiosk_phone_intercom/card.js', str(Path(__file__).parent / 'frontend' / 'card.js'), False),
         StaticPathConfig('/kiosk_phone_intercom/management.js', str(Path(__file__).parent / 'frontend' / 'management.js'), False),
-        StaticPathConfig('/kiosk_phone_intercom/vendor', str(Path(__file__).parent / 'frontend' / 'vendor'), False),
+        StaticPathConfig('/kiosk_phone_intercom/management.css', str(Path(__file__).parent / 'frontend' / 'management.css'), False),
+        StaticPathConfig('/kiosk_phone_intercom/icon.png', str(Path(__file__).parent / 'brand' / 'icon.png'), False),
     ])
     for handler in (ws_subscribe, ws_action, ws_audio, ws_talk, ws_call, ws_management):
         websocket_api.async_register_command(hass, handler)

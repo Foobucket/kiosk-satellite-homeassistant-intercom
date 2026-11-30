@@ -1,6 +1,7 @@
 {
   "domain": "kiosk_phone_intercom",
   "name": "Kiosk Satellite HomeAssistant Intercom",
+  "after_dependencies": ["mobile_app"],
   "categories": ["security_safety.doorbells_intercoms"],
   "codeowners": ["@HeedfulCrayon"],
   "config_flow": true,

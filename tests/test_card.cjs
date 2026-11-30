@@ -19,7 +19,8 @@ const { JSDOM } = require('jsdom');
     createBufferSource(){return {connect(){},start(t){delivered=t;}};}
   }
   w.AudioContext = FakeAudioContext;
-  w.eval(fs.readFileSync('custom_components/kiosk_phone_intercom/frontend/card.js','utf8'));
+  // Exercise the card even if the script is decoded using a legacy charset.
+  w.eval(fs.readFileSync('custom_components/kiosk_phone_intercom/frontend/card.js','latin1'));
   let onEvent, subscription; const messages=[];
   const hass = {
     connection:{subscribeMessage: async (cb, msg) => {subscription=msg; onEvent=cb; return ()=>{};}},

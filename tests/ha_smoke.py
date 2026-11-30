@@ -172,8 +172,8 @@ async def main():
                     assert page.status == 200
                 async with session.get(f'http://127.0.0.1:{ha_port}/kiosk_phone_intercom/management.js') as script:
                     assert script.status == 200 and 'kiosk-phone-management' in await script.text()
-                for asset in ('kiosk-satellite-app.css', 'kiosk-satellite-mark.svg', 'google-sans-latin.woff2'):
-                    async with session.get(f'http://127.0.0.1:{ha_port}/kiosk_phone_intercom/vendor/{asset}') as response:
+                for asset in ('management.css', 'icon.png'):
+                    async with session.get(f'http://127.0.0.1:{ha_port}/kiosk_phone_intercom/{asset}') as response:
                         assert response.status == 200 and len(await response.read()) > 100
                 for _ in range(100):
                     peer=bridge.discovery.peers.get('kiosk123')
