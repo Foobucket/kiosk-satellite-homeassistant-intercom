@@ -1,18 +1,20 @@
 {
   "domain": "kiosk_phone_intercom",
   "name": "Kiosk Satellite HomeAssistant Intercom",
-  "version": "0.6.0",
+  "categories": ["security_safety.doorbells_intercoms"],
+  "codeowners": ["@HeedfulCrayon"],
   "config_flow": true,
-  "documentation": "https://github.com/jxlarrea/kiosk-satellite/blob/main/docs/intercom.md",
-  "codeowners": [],
-  "iot_class": "local_push",
   "dependencies": [
     "http",
-    "network",
-    "websocket_api",
     "lovelace",
+    "network",
+    "panel_custom",
     "persistent_notification",
-    "zeroconf",
-    "panel_custom"
-  ]
+    "websocket_api",
+    "zeroconf"
+  ],
+  "documentation": "https://github.com/HeedfulCrayon/kiosk-satellite-homeassistant-intercom#readme",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/HeedfulCrayon/kiosk-satellite-homeassistant-intercom/issues",
+  "version": "0.6.0"
 }

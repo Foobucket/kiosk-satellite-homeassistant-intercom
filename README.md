@@ -33,7 +33,7 @@ The integration adds a virtual phone to your Kiosk Satellite intercom and create
 
 ## Get started
 
-1. Install the `kiosk_phone_intercom` integration folder in Home Assistant's `custom_components` folder, then restart Home Assistant.
+1. In Home Assistant, open **Settings → Marketplace → Add from link** and enter `HeedfulCrayon/kiosk-satellite-homeassistant-intercom`. Connect GitHub if prompted, then install the integration. Alternatively, install the `kiosk_phone_intercom` integration folder in Home Assistant's `custom_components` folder and restart Home Assistant.
 2. On each kiosk, turn on **Remote Administration**, **Find other kiosks**, and **Intercom**. Set the same intercom key on each one and turn off **Encrypt communications** after reviewing the privacy note above.
 3. In Home Assistant, open **Settings → Devices & services → Add integration** and search for **Kiosk Satellite HomeAssistant Intercom**.
 4. Choose the Home Assistant user and Companion app notification entity for the phone. Enter the intercom key and a name for the phone. If Home Assistant offers a network choice, select the network your kiosks use.
