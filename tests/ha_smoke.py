@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 import secrets
 import socket
 import tempfile
+from types import SimpleNamespace
 
 from aiohttp import ClientSession, web, WSMsgType
 from homeassistant import bootstrap, loader
@@ -118,10 +119,43 @@ async def main():
         assert (await existing.async_load(False))['views'][0]['title'] == 'Existing view'
         assert any(item.get('url') == '/kiosk_phone_intercom/card.js' for item in hass.data[LOVELACE_DATA].resources.async_items())
         assert entry.state.value == 'loaded', entry.state
+        from homeassistant.helpers import entity_registry as er
+        registry = er.async_get(hass)
+        def setting_id(domain, key):
+            return registry.async_get_entity_id(domain, 'kiosk_phone_intercom', f'{entry.entry_id}_{key}')
+        channel_id = setting_id('text', 'notification_channel')
+        vibration_id = setting_id('text', 'notification_vibration')
+        persistent_id = setting_id('switch', 'notification_persistent')
+        assert channel_id and vibration_id and persistent_id
+        await hass.services.async_call('text', 'set_value', {'entity_id': channel_id, 'value': 'Intercom'}, blocking=True)
+        await hass.services.async_call('text', 'set_value', {'entity_id': vibration_id, 'value': '0, 500'}, blocking=True)
+        await hass.services.async_call('switch', 'turn_on', {'entity_id': persistent_id}, blocking=True)
+        assert entry.options['notification_channel'] == 'Intercom'
         bridge = hass.data['kiosk_phone_intercom']['entries'][entry.entry_id]['bridge']
         notifications = []
-        async def fake_notify(service): notifications.append(service.data)
+        started, release = asyncio.Event(), asyncio.Event()
+        delay_notification = True
+        async def fake_notify(service):
+            notifications.append(service.data)
+            if delay_notification and service.data.get('message') != 'clear_notification':
+                started.set()
+                await release.wait()
         hass.services.async_register('notify', 'mobile_app_test', fake_notify)
+        # A call ending during delivery must clear only after the send completes.
+        race_call = SimpleNamespace(action='race', name='Test kiosk')
+        bridge.call = race_call
+        send_task = asyncio.create_task(bridge.notify(race_call))
+        await started.wait()
+        bridge.call = None
+        clear_task = asyncio.create_task(bridge.call_ended(race_call))
+        await asyncio.sleep(0)
+        assert len(notifications) == 1
+        release.set()
+        await asyncio.gather(send_task, clear_task)
+        assert notifications[1]['message'] == 'clear_notification'
+        assert notifications[1]['data']['tag'] == notifications[0]['data']['tag']
+        notifications.clear()
+        delay_notification = False
         verifier = TokenVerifier(KEY)
         signals = []
         async def on_signal(request):
@@ -233,6 +267,13 @@ async def main():
                     assert signals[-1]['action']=='hangup'
                     assert notifications and notifications[0]['data']['actions'][0]['action']=='URI'
                     assert notifications[0]['data']['actions'][0]['uri'] == entry.data['dashboard_path']
+                    assert notifications[0]['data']['channel'] == 'Intercom'
+                    assert notifications[0]['data']['vibrationPattern'] == '0, 500'
+                    assert notifications[0]['data']['persistent'] and notifications[0]['data']['sticky']
+                    for _ in range(100):
+                        if len(notifications) > 1: break
+                        await asyncio.sleep(.01)
+                    assert notifications[1] == {'message': 'clear_notification', 'data': {'tag': notifications[0]['data']['tag']}}
                     # Discover the kiosk from a real mDNS packet and place a call
                     # through the same authenticated HA WebSocket as the card.
                     for _ in range(100):
@@ -275,6 +316,9 @@ async def main():
             assert await hass.config_entries.async_setup(entry.entry_id)
             assert entry.title == 'Kiosk Satellite HomeAssistant Intercom'
             assert dict(entry.data) == saved_data
+            assert hass.states.get(channel_id).state == 'Intercom'
+            assert hass.states.get(vibration_id).state == '0, 500'
+            assert hass.states.get(persistent_id).state == 'on'
             assert (await dashboard.async_load(False))['views'][0]['title'] == 'User edited'
             # Reconfigure the network through Home Assistant without replacing the entry.
             async with ClientSession(headers={'Authorization': 'Bearer '+access}) as admin:
