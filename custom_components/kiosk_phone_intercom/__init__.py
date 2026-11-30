@@ -18,7 +18,7 @@ from homeassistant.helpers import config_validation as cv
 from .bridge import Bridge, LAN_NETWORKS
 from .const import DOMAIN, NAME
 from .dashboard import ensure_dashboard
-from .discovery import KioskDiscovery, safe_admin_origin
+from .discovery import IdentityCoordinator, KioskDiscovery, safe_admin_origin
 from .mdns import Announcer, announcement
 from .network import async_available_networks
 from .notifications import mobile_notify_target
@@ -149,7 +149,8 @@ async def async_setup_entry(hass, entry):
         announcer = Announcer(local_ip, packet, goodbye)
         await announcer.start()
         aio_zeroconf = await async_get_async_instance(hass)
-        discovery = KioskDiscovery(aio_zeroconf.zeroconf, bridge)
+        coordinator = hass.data[DOMAIN].setdefault('identity_coordinator', IdentityCoordinator())
+        discovery = KioskDiscovery(aio_zeroconf.zeroconf, bridge, coordinator)
         bridge.discovery = discovery
         await discovery.start()
     except Exception as exc:
