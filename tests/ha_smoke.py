@@ -88,6 +88,7 @@ async def main():
                 assert response.status == 200 and result['type'] == 'create_entry', result
         await hass.async_block_till_done()
         entry = hass.config_entries.async_entries('kiosk_phone_intercom')[0]
+        assert entry.title == 'Kiosk Satellite HomeAssistant Intercom'
         assert entry.data['user_id'] == user.id
         assert entry.data['managed_dashboard'] == 'kiosk-phone-intercom-2', entry.data
         assert entry.data['dashboard_path'] == '/' + entry.data['managed_dashboard'] + '/call'
@@ -258,7 +259,9 @@ async def main():
             # Simulate a 0.2 upgrade with a previously generated, edited dashboard.
             saved_data = dict(entry.data)
             assert await hass.config_entries.async_unload(entry.entry_id)
+            hass.config_entries.async_update_entry(entry, title='Kiosk Phone Intercom')
             assert await hass.config_entries.async_setup(entry.entry_id)
+            assert entry.title == 'Kiosk Satellite HomeAssistant Intercom'
             assert dict(entry.data) == saved_data
             assert (await dashboard.async_load(False))['views'][0]['title'] == 'User edited'
             # Simulate updating a 0.1.x entry in place. Existing peer fields are
@@ -267,8 +270,9 @@ async def main():
             legacy.pop('managed_dashboard')
             legacy.update({'peer_ip':'192.168.1.12', 'peer_id':'old-kiosk', 'dashboard_path':'/lovelace/old'})
             assert await hass.config_entries.async_unload(entry.entry_id)
-            hass.config_entries.async_update_entry(entry, data=legacy)
+            hass.config_entries.async_update_entry(entry, data=legacy, title='My intercom')
             assert await hass.config_entries.async_setup(entry.entry_id)
+            assert entry.title == 'My intercom'
             assert entry.data['key'] == KEY and entry.data['user_id'] == user.id
             assert entry.data['managed_dashboard'] == 'kiosk-phone-intercom-3'
             assert (await existing.async_load(False))['views'][0]['title'] == 'Existing view'

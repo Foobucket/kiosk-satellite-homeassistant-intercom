@@ -1,6 +1,6 @@
 {
   "domain": "kiosk_phone_intercom",
-  "name": "Kiosk Phone Intercom (experimental)",
+  "name": "Kiosk Satellite HomeAssistant Intercom",
   "version": "0.6.0",
   "config_flow": true,
   "documentation": "https://github.com/jxlarrea/kiosk-satellite/blob/main/docs/intercom.md",

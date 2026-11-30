@@ -2,7 +2,7 @@
   "config": {
     "step": {
       "user": {
-        "title": "Kiosk Phone Intercom",
+        "title": "Kiosk Satellite HomeAssistant Intercom",
         "description": "Select the Home Assistant user, enter the shared intercom key and the Home Assistant LAN address. Kiosks sharing the key can discover the phone. The kiosk LAN connection is unencrypted; see README.",
         "data": {
           "local_ip": "Home Assistant LAN IPv4 address",

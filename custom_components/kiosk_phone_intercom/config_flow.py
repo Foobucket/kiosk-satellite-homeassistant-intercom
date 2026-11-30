@@ -4,7 +4,7 @@ import re
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.helpers import selector
-from .const import DOMAIN
+from .const import DOMAIN, NAME
 
 
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -28,7 +28,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except ValueError:
                 errors['base'] = 'invalid_ip'
             if not errors:
-                return self.async_create_entry(title='Kiosk Phone Intercom', data=user_input)
+                return self.async_create_entry(title=NAME, data=user_input)
         return self.async_show_form(step_id='user', errors=errors, data_schema=vol.Schema({
             vol.Required('user_id'): selector.SelectSelector(selector.SelectSelectorConfig(
                 options=[{'value': user.id, 'label': f'{user.name} ({user.id[:8]})'} for user in users],

@@ -12,7 +12,7 @@ from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 
 from .bridge import Bridge
-from .const import DOMAIN
+from .const import DOMAIN, NAME
 from .dashboard import ensure_dashboard
 from .discovery import KioskDiscovery, safe_admin_origin
 from .mdns import Announcer, announcement
@@ -62,6 +62,8 @@ def management_target(hass, entry):
 
 
 async def async_setup_entry(hass, entry):
+    if entry.title == 'Kiosk Phone Intercom':
+        hass.config_entries.async_update_entry(entry, title=NAME)
     try:
         await ensure_dashboard(hass, entry)
     except Exception as exc:

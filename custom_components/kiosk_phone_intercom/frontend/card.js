@@ -267,4 +267,4 @@ class KioskPhoneIntercomCard extends HTMLElement {
 }
 customElements.define('kiosk-phone-intercom-card', KioskPhoneIntercomCard);
 window.customCards = window.customCards || [];
-window.customCards.push({type:'kiosk-phone-intercom-card', name:'Kiosk phone intercom', description:'Foreground audio call from a kiosk'});
+window.customCards.push({type:'kiosk-phone-intercom-card', name:'Kiosk Satellite HomeAssistant Intercom', description:'Foreground audio call from a kiosk'});
