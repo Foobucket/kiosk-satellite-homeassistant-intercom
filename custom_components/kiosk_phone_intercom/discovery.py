@@ -5,7 +5,9 @@ import ipaddress
 import json
 import logging
 import re
+import time
 from urllib.parse import urlsplit
+from weakref import WeakValueDictionary
 
 from aiohttp import ClientError
 from zeroconf import IPVersion, ServiceStateChange
@@ -17,6 +19,51 @@ _LOGGER = logging.getLogger(__name__)
 SERVICE = '_kiosk-satellite._tcp.local.'
 MAX_PEERS = 64
 _HOST = re.compile(r'^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$', re.I)
+PROBE_INTERVAL = 1.1  # Kiosk Satellite allows one identity probe per source IP per second.
+
+
+class ProbeRateLimited(Exception):
+    """The kiosk is reachable but has temporarily rejected identity probes."""
+
+
+class IdentityCoordinator:
+    """Share recent identity probes between phone entries on this HA instance."""
+
+    def __init__(self):
+        self._locks = WeakValueDictionary()
+        self._results = {}
+
+    async def get(self, session, address, port, tls):
+        key = (address, port, tls)
+        lock = self._locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            cached = self._results.get(key)
+            if cached and time.monotonic() - cached[0] < PROBE_INTERVAL:
+                return cached[1]
+            scheme = 'https' if tls else 'http'
+            url = f'{scheme}://{address}:{port}/api/intercom/identity'
+            for attempt in range(2):
+                async with session.get(url, ssl=False if tls else None, allow_redirects=False) as response:
+                    if response.status == 429:
+                        rate_limited = True
+                    elif response.status != 200 or response.content_length and response.content_length > 16384:
+                        raise ValueError('identity refused')
+                    else:
+                        rate_limited = False
+                        raw = await response.content.read(16385)
+                        if len(raw) > 16384:
+                            raise ValueError('identity too large')
+                        data = json.loads(raw)
+                if rate_limited:
+                    if attempt == 0:
+                        await asyncio.sleep(PROBE_INTERVAL)
+                        continue
+                    raise ProbeRateLimited
+                now = time.monotonic()
+                self._results = {k: value for k, value in self._results.items()
+                                 if now - value[0] < PROBE_INTERVAL}
+                self._results[key] = (now, data)
+                return data
 
 
 def safe_admin_origin(value):
@@ -66,9 +113,10 @@ class Peer:
 
 
 class KioskDiscovery:
-    def __init__(self, zeroconf, bridge):
+    def __init__(self, zeroconf, bridge, coordinator=None):
         self.zc = zeroconf
         self.bridge = bridge
+        self.coordinator = coordinator or IdentityCoordinator()
         self.browser = None
         self.peers = {}
         self.tasks = set()
@@ -169,20 +217,11 @@ class KioskDiscovery:
     async def probe(self, peer):
         if self.closed or self.peers.get(peer.kiosk_id) is not peer:
             return
-        scheme = 'https' if peer.admin_tls else 'http'
         try:
             # Kiosk admin certificates are commonly self-signed. This GET is
             # public and never carries the intercom key or an auth token. Its
             # response is only a discovery hint; calls still need signed tokens.
-            async with self.bridge.session.get(f'{scheme}://{peer.address}:{peer.admin_port}/api/intercom/identity',
-                                               ssl=False if peer.admin_tls else None,
-                                               allow_redirects=False) as response:
-                if response.status != 200 or response.content_length and response.content_length > 16384:
-                    raise ValueError('identity refused')
-                raw = await response.content.read(16385)
-                if len(raw) > 16384:
-                    raise ValueError('identity too large')
-                data = json.loads(raw)
+            data = await self.coordinator.get(self.bridge.session, peer.address, peer.admin_port, peer.admin_tls)
             if not isinstance(data, dict) or data.get('id') != peer.kiosk_id:
                 raise ValueError('identity mismatch')
             endpoint = data.get('endpoint')
@@ -208,6 +247,9 @@ class KioskDiscovery:
             peer.status = status
             if isinstance(data.get('name'), str) and 0 < len(data['name']) <= 128:
                 peer.name = data['name']
+        except ProbeRateLimited:
+            # A 429 says the kiosk is reachable; retain its last known state.
+            return
         except (ClientError, OSError, ValueError, TypeError, asyncio.TimeoutError):
             peer.status = 'unreachable'
             peer.intercom_port = 0

@@ -363,6 +363,8 @@ async def main():
             await hass.async_block_till_done()
             second = next(e for e in hass.config_entries.async_entries('kiosk_phone_intercom') if e.entry_id != entry.entry_id)
             assert second.state.value == 'loaded'
+            active = hass.data['kiosk_phone_intercom']['entries']
+            assert active[entry.entry_id]['discovery'].coordinator is active[second.entry_id]['discovery'].coordinator
             assert second.data['managed_dashboard'] == entry.data['managed_dashboard']
             second_config = await shared_dashboard.async_load(False)
             second_view = next(view for view in second_config['views'] if any(card.get('entry_id') == second.entry_id for card in view.get('cards', [])))

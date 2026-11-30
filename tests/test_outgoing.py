@@ -12,7 +12,9 @@ KEY = 'not-a-real-key'
 
 
 @pytest.fixture
-async def outgoing_env():
+async def outgoing_env(monkeypatch):
+    # These tests change the simulated identity immediately between probes.
+    monkeypatch.setattr('custom_components.kiosk_phone_intercom.discovery.PROBE_INTERVAL', 0)
     client = ClientSession()
     received = asyncio.Queue()
     actions = []
