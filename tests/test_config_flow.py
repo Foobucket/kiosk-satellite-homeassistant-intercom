@@ -1,29 +1,64 @@
-"""Multiple configuration flow validation."""
+"""Configuration and network selection flows."""
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from custom_components.kiosk_phone_intercom.config_flow import ConfigFlow
 
+NETWORKS = {
+    'lan': {'address': '192.168.1.2', 'label': 'LAN — 192.168.1.2/24'},
+    'iot': {'address': '10.0.1.2', 'label': 'IoT — 10.0.1.2/24'},
+}
+DATA = {'user_id': 'user', 'key': 'key', 'notify_service': 'mobile_app_phone',
+        'port': 8768, 'display_name': 'Second'}
 
-async def test_multiple_entries_choose_unique_port_and_reject_conflicts():
+
+def flow_for(entries=()):
     flow = ConfigFlow()
     flow.hass = SimpleNamespace(auth=SimpleNamespace(async_get_users=AsyncMock(return_value=[
         SimpleNamespace(id='user', name='User', is_active=True, system_generated=False)
     ])))
-    flow._async_current_entries = Mock(return_value=[
-        SimpleNamespace(data={'local_ip': '192.168.1.2', 'port': 8767})
-    ])
+    flow._async_current_entries = Mock(return_value=list(entries))
     flow.async_show_form = Mock(side_effect=lambda **kwargs: kwargs)
     flow.async_create_entry = Mock(side_effect=lambda **kwargs: kwargs)
-    form = await flow.async_step_user()
-    assert form['data_schema']({'user_id': 'user', 'local_ip': '192.168.1.2',
-                                'key': 'key', 'notify_service': 'mobile_app_phone',
-                                'display_name': 'Second'})['port'] == 8768
-    data = {'user_id': 'user', 'local_ip': '192.168.1.2', 'key': 'key',
-            'notify_service': 'mobile_app_phone', 'port': 8767, 'display_name': 'Second'}
-    conflict = await flow.async_step_user(data)
-    assert conflict['errors']['port'] == 'port_in_use'
-    data['port'] = 8768
-    created = await flow.async_step_user(data)
-    assert created['title'] == 'Second'
-    assert created['data'] == data
+    return flow
+
+
+async def test_single_network_is_automatic_and_port_conflicts_are_rejected():
+    flow = flow_for([SimpleNamespace(data={'local_ip': '192.168.1.2', 'port': 8767})])
+    with patch('custom_components.kiosk_phone_intercom.config_flow.async_available_networks', new_callable=AsyncMock, return_value={'lan': NETWORKS['lan']}):
+        form = await flow.async_step_user()
+        assert 'network' not in {str(key) for key in form['data_schema'].schema}
+        assert form['data_schema']({key: value for key, value in DATA.items() if key != 'port'})['port'] == 8768
+        conflict = await flow.async_step_user({**DATA, 'port': 8767})
+        assert conflict['errors']['port'] == 'port_in_use'
+        created = await flow.async_step_user(DATA)
+        assert created['title'] == 'Second' and created['data']['network'] == 'lan'
+
+
+async def test_multiple_networks_require_a_valid_selection():
+    flow = flow_for()
+    with patch('custom_components.kiosk_phone_intercom.config_flow.async_available_networks', new_callable=AsyncMock, return_value=NETWORKS):
+        form = await flow.async_step_user()
+        assert 'network' in {str(key) for key in form['data_schema'].schema}
+        assert (await flow.async_step_user(DATA))['errors']['base'] == 'invalid_network'
+        assert (await flow.async_step_user({**DATA, 'network': 'missing'}))['errors']['base'] == 'invalid_network'
+        result = await flow.async_step_user({**DATA, 'network': 'iot'})
+        assert result['data']['network'] == 'iot'
+
+
+async def test_no_network_prevents_configuration():
+    flow = flow_for()
+    with patch('custom_components.kiosk_phone_intercom.config_flow.async_available_networks', new_callable=AsyncMock, return_value={}):
+        assert (await flow.async_step_user(DATA))['errors']['base'] == 'network_unavailable'
+
+
+async def test_reconfigure_changes_network_without_losing_credentials():
+    flow = flow_for()
+    entry = SimpleNamespace(data={'network': 'lan', 'key': 'secret'})
+    flow._get_reconfigure_entry = Mock(return_value=entry)
+    flow.async_update_reload_and_abort = Mock(return_value={'type': 'abort'})
+    with patch('custom_components.kiosk_phone_intercom.config_flow.async_available_networks', new_callable=AsyncMock, return_value=NETWORKS):
+        assert (await flow.async_step_reconfigure())['step_id'] == 'reconfigure'
+        assert (await flow.async_step_reconfigure({'network': 'stale'}))['errors']['base'] == 'invalid_network'
+        await flow.async_step_reconfigure({'network': 'iot'})
+        flow.async_update_reload_and_abort.assert_called_once_with(entry, data_updates={'network': 'iot'})

@@ -3,23 +3,31 @@
     "step": {
       "user": {
         "title": "Kiosk Satellite HomeAssistant Intercom",
-        "description": "Select the Home Assistant user, enter the shared intercom key and the Home Assistant LAN address. Kiosks sharing the key can discover the phone. The kiosk LAN connection is unencrypted; see README.",
+        "description": "Select the Home Assistant user and enter the shared intercom key. If multiple networks are enabled, choose the one your kiosks can reach. The kiosk LAN connection is unencrypted; see README.",
         "data": {
-          "local_ip": "Home Assistant LAN IPv4 address",
           "key": "Shared intercom key",
           "notify_service": "Phone notify service (mobile_app_...)",
           "port": "LAN listener port",
           "display_name": "Name shown on kiosk",
-          "user_id": "Authorized Home Assistant user"
+          "user_id": "Authorized Home Assistant user",
+          "network": "Network for kiosk connections"
+        }
+      },
+      "reconfigure": {
+        "title": "Choose network",
+        "description": "Select the Home Assistant network your kiosks can reach.",
+        "data": {
+          "network": "Network for kiosk connections"
         }
       }
     },
     "error": {
-      "invalid_ip": "Enter a valid IPv4 address for Home Assistant.",
       "invalid_notify": "Enter a mobile_app_ notification service name without notify.",
       "invalid_key": "Enter the shared key.",
       "invalid_user": "Choose an active Home Assistant user.",
-      "port_in_use": "Another phone is already using this address and port."
+      "port_in_use": "Another phone is already using this port.",
+      "network_unavailable": "No enabled LAN IPv4 network is available. Check Home Assistant network settings and try again.",
+      "invalid_network": "Select an available network."
     }
   }
 }

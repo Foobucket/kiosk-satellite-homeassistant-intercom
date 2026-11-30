@@ -6,6 +6,7 @@ import asyncio
 import base64
 import logging
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 import secrets
 import socket
 import tempfile
@@ -53,12 +54,17 @@ async def main():
         assert ha is not None
         hass.config.internal_url = f'http://127.0.0.1:{ha_port}'
         assert await async_setup_component(hass, 'kiosk_phone_intercom', {})
+        # Isolate the virtual phone on loopback while testing the real HA flow.
+        address_patch = patch('custom_components.kiosk_phone_intercom.async_get_local_address', new_callable=AsyncMock, return_value='127.0.0.1')
+        address_patch.start()
+        network_patch = patch('custom_components.kiosk_phone_intercom.config_flow.async_available_networks', new_callable=AsyncMock, return_value={'test-network': {'address':'127.0.0.1', 'label':'Loopback test'}, 'other-network': {'address':'127.0.0.1', 'label':'Other network'}})
+        network_patch.start()
         assert await async_setup_component(hass, 'config', {})
         user = await hass.auth.async_create_user('Test user', group_ids=[GROUP_ID_ADMIN])
         await hass.async_start()
         refresh = await hass.auth.async_create_refresh_token(user, client_id='http://localhost/')
         access = hass.auth.async_create_access_token(refresh)
-        info = {'local_ip':'127.0.0.1', 'key':KEY,
+        info = {'network':'test-network', 'key':KEY,
                 'notify_service':'mobile_app_test', 'port':bridge_port,
                 'display_name':'Test Phone', 'user_id':user.id}
         # The real UI uses this REST endpoint; its flow context does not include a user_id.
@@ -79,7 +85,8 @@ async def main():
                 flow = await response.json()
                 assert response.status == 200 and flow['type'] == 'form', flow
                 names = {field['name'] for field in flow['data_schema']}
-                assert not names.intersection({'peer_ip','peer_id','dashboard_path'}), names
+                assert not names.intersection({'peer_ip','peer_id','dashboard_path','local_ip'}), names
+                assert 'network' in names, names
                 user_field = next(field for field in flow['data_schema'] if field['name']=='user_id')
                 assert user.id in str(user_field), user_field
             async with admin.post(f'http://127.0.0.1:{ha_port}/api/config/config_entries/flow/{flow["flow_id"]}',
@@ -264,16 +271,31 @@ async def main():
             assert entry.title == 'Kiosk Satellite HomeAssistant Intercom'
             assert dict(entry.data) == saved_data
             assert (await dashboard.async_load(False))['views'][0]['title'] == 'User edited'
+            # Reconfigure the network through Home Assistant without replacing the entry.
+            async with ClientSession(headers={'Authorization': 'Bearer '+access}) as admin:
+                async with admin.post(f'http://127.0.0.1:{ha_port}/api/config/config_entries/flow',
+                                      json={'handler':'kiosk_phone_intercom', 'entry_id':entry.entry_id}) as response:
+                    reconfigure = await response.json()
+                    assert reconfigure['type'] == 'form' and reconfigure['step_id'] == 'reconfigure', reconfigure
+                async with admin.post(f'http://127.0.0.1:{ha_port}/api/config/config_entries/flow/{reconfigure["flow_id"]}',
+                                      json={'network':'other-network'}) as response:
+                    result = await response.json()
+                    assert result['type'] == 'abort' and result['reason'] == 'reconfigure_successful', result
+            await hass.async_block_till_done()
+            assert entry.data['network'] == 'other-network' and entry.data['key'] == KEY
+            assert entry.state.value == 'loaded'
             # Simulate updating a 0.1.x entry in place. Existing peer fields are
             # tolerated; credentials are retained and a new dashboard is created.
             legacy = dict(entry.data)
             legacy.pop('managed_dashboard')
-            legacy.update({'peer_ip':'192.168.1.12', 'peer_id':'old-kiosk', 'dashboard_path':'/lovelace/old'})
+            legacy.pop('network')
+            legacy.update({'local_ip':'192.168.1.99', 'peer_ip':'192.168.1.12', 'peer_id':'old-kiosk', 'dashboard_path':'/lovelace/old'})
             assert await hass.config_entries.async_unload(entry.entry_id)
             hass.config_entries.async_update_entry(entry, data=legacy, title='My intercom')
             assert await hass.config_entries.async_setup(entry.entry_id)
             assert entry.title == 'My intercom'
             assert entry.data['key'] == KEY and entry.data['user_id'] == user.id
+            assert hass.data['kiosk_phone_intercom']['entries'][entry.entry_id]['bridge'].local_ip == '127.0.0.1'
             assert entry.data['managed_dashboard'] == 'kiosk-phone-intercom-3'
             assert (await existing.async_load(False))['views'][0]['title'] == 'Existing view'
             assert (await dashboard.async_load(False))['views'][0]['title'] == 'User edited'
@@ -312,6 +334,8 @@ async def main():
             await kiosk_advertiser.stop()
             await runner.cleanup()
             await hass.async_stop(force=True)
+            network_patch.stop()
+            address_patch.stop()
             await test_zc.ha_async_close()
 
 asyncio.run(main())

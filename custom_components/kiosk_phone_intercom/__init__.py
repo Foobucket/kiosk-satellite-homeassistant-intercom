@@ -1,5 +1,6 @@
 """Experimental kiosk intercom bridge for one authorized HA user."""
 from contextlib import suppress
+import ipaddress
 import logging
 from pathlib import Path
 from urllib.parse import urlencode
@@ -7,15 +8,17 @@ from urllib.parse import urlencode
 import probatio
 from homeassistant.components import websocket_api, persistent_notification, frontend, panel_custom
 from homeassistant.components.http import StaticPathConfig
+from homeassistant.components.network import MDNS_TARGET_IP, async_get_source_ip
 from homeassistant.components.zeroconf import async_get_async_instance
 from homeassistant.core import callback
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 
-from .bridge import Bridge
+from .bridge import Bridge, LAN_NETWORKS
 from .const import DOMAIN, NAME
 from .dashboard import ensure_dashboard
 from .discovery import KioskDiscovery, safe_admin_origin
 from .mdns import Announcer, announcement
+from .network import async_available_networks
 
 _LOGGER = logging.getLogger(__name__)
 MANAGEMENT_PATH = 'kiosk-phone-intercom-manage'
@@ -49,7 +52,7 @@ async def async_setup(hass, config):
     return True
 
 
-def management_target(hass, entry):
+def management_target(hass, entry, local_ip):
     """Return only a Home Assistant-configured LAN origin, never a request Host."""
     if not hass.data.get(DOMAIN, {}).get('management_panel_available'):
         return None
@@ -57,11 +60,31 @@ def management_target(hass, entry):
         origin = safe_admin_origin(hass.config.internal_url)
     else:
         api = hass.config.api
-        origin = safe_admin_origin(f'{"https" if api.use_ssl else "http"}://{entry.data["local_ip"]}:{api.port}') if api else ''
+        origin = safe_admin_origin(f'{"https" if api.use_ssl else "http"}://{local_ip}:{api.port}') if api else ''
     return f'{origin}/{MANAGEMENT_PATH}?{urlencode({"entry_id": entry.entry_id})}' if origin else None
 
 
+async def async_get_local_address(hass, selected_network=None):
+    """Select the IPv4 address Home Assistant uses for multicast discovery."""
+    try:
+        if selected_network is not None:
+            networks = await async_available_networks(hass)
+            if selected_network not in networks:
+                raise ValueError('Selected network is no longer enabled or available')
+            return networks[selected_network]['address']
+        address = await async_get_source_ip(hass, target_ip=MDNS_TARGET_IP)
+        ip = ipaddress.IPv4Address(address)
+        if ip.is_loopback or not any(ip in network for network in LAN_NETWORKS):
+            raise ValueError('No usable private LAN IPv4 address was selected')
+        return str(ip)
+    except (HomeAssistantError, ValueError, TypeError) as exc:
+        raise ConfigEntryNotReady(
+            'Cannot determine a usable Home Assistant LAN IPv4 address; check enabled network adapters'
+        ) from exc
+
+
 async def async_setup_entry(hass, entry):
+    local_ip = await async_get_local_address(hass, entry.data.get('network'))
     if entry.title == 'Kiosk Phone Intercom':
         hass.config_entries.async_update_entry(entry, title=NAME)
     try:
@@ -92,13 +115,13 @@ async def async_setup_entry(hass, entry):
                                  {'action': call.action, 'title': 'Decline', 'authenticationRequired': True}]}
         }, blocking=True)
 
-    bridge = Bridge(d['key'], d['local_ip'], d['port'], virtual_id,
-                    d['display_name'], publish, notify, management_url=lambda: management_target(hass, entry))
+    bridge = Bridge(d['key'], local_ip, d['port'], virtual_id,
+                    d['display_name'], publish, notify, management_url=lambda: management_target(hass, entry, local_ip))
     try:
         await bridge.start()
-        packet = announcement(virtual_id, d['display_name'], d['local_ip'], d['port'])
-        goodbye = announcement(virtual_id, d['display_name'], d['local_ip'], d['port'], 0)
-        announcer = Announcer(d['local_ip'], packet, goodbye)
+        packet = announcement(virtual_id, d['display_name'], local_ip, d['port'])
+        goodbye = announcement(virtual_id, d['display_name'], local_ip, d['port'], 0)
+        announcer = Announcer(local_ip, packet, goodbye)
         await announcer.start()
         aio_zeroconf = await async_get_async_instance(hass)
         discovery = KioskDiscovery(aio_zeroconf.zeroconf, bridge)

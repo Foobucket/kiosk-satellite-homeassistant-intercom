@@ -46,11 +46,11 @@ def test_redirect_target_uses_local_ha_config_not_request_host():
     hass=SimpleNamespace(data={'kiosk_phone_intercom':{'management_panel_available':True}},
         config=SimpleNamespace(internal_url='https://home.local:8443',api=SimpleNamespace(use_ssl=False,port=8123)))
     entry=SimpleNamespace(entry_id='first', data={'local_ip':'192.168.1.5'})
-    assert management_target(hass,entry)==f'https://home.local:8443/{MANAGEMENT_PATH}?entry_id=first'
+    assert management_target(hass,entry,'192.168.1.5')==f'https://home.local:8443/{MANAGEMENT_PATH}?entry_id=first'
     hass.config.internal_url=None
-    assert management_target(hass,entry)==f'http://192.168.1.5:8123/{MANAGEMENT_PATH}?entry_id=first'
+    assert management_target(hass,entry,'192.168.1.5')==f'http://192.168.1.5:8123/{MANAGEMENT_PATH}?entry_id=first'
     hass.data['kiosk_phone_intercom']['management_panel_available']=False
-    assert management_target(hass,entry) is None
+    assert management_target(hass,entry,'192.168.1.5') is None
 
 
 def test_management_targets_selected_phone_and_admin_can_view_it():
