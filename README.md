@@ -41,7 +41,15 @@ If you are updating from an earlier version, your saved settings and dashboard e
 
 ## Using the intercom
 
+When a kiosk calls, open the Phone Intercom dashboard to answer or decline.
+
+![Incoming call from the Kitchen kiosk with Answer and Decline buttons](docs/images/phone-intercom-incoming-call.jpg)
+
 Keep the Companion app open to the intercom view and your phone unlocked while you talk. In push-to-talk mode, hold **Hold to talk** while speaking and release it to listen. You can switch to hands-free during a call. The kiosk may have its own talk setting, so the person at the kiosk may also need to hold a button to speak.
+
+![Connected call with the Kitchen kiosk showing talk, hands-free, and hang-up controls](docs/images/phone-intercom-call-in-progress.jpg)
+
+*These screenshots show a simulated Kitchen kiosk in a test Home Assistant instance.*
 
 From a kiosk's device menu, select the virtual phone to open its overview. You can use the device menu there to return to a discovered kiosk or open the Phone Intercom dashboard.
 
@@ -68,5 +76,5 @@ The intercom carries audio only. It is not a background calling service, and not
 ## License
 
 The original work in this project is available under the [MIT License](LICENSE).
-The documentation screenshot includes Home Assistant material with separate terms; see [License information](LICENSE-INFO.md) and the
+The documentation screenshots include Home Assistant material with separate terms; see [License information](LICENSE-INFO.md) and the
 [third-party notices](custom_components/kiosk_phone_intercom/THIRD-PARTY-NOTICES.md).
