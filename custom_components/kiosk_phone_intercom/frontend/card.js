@@ -55,11 +55,39 @@ class KioskPhoneIntercomCard extends HTMLElement {
   _render() {
     const card = document.createElement('ha-card');
     card.innerHTML = `<style>.box{padding:20px} h2{margin:0 0 12px;font-size:1.2em} .status{margin:10px 0} .kiosk{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:8px 0}.kiosk small{display:block;opacity:.75} button{font:inherit;border:0;border-radius:8px;padding:10px 16px;margin:4px 8px 4px 0;background:var(--primary-color);color:var(--text-primary-color)} button.end{background:var(--error-color,#b3261e);color:white} button:disabled{opacity:.5} button.ptt{touch-action:none;user-select:none;-webkit-user-select:none;min-height:55px} button.ptt.active{background:var(--success-color,#16764a);color:white} .error{color:var(--error-color,#b3261e)}</style><div class="box"><h2>Phone intercom</h2><div class="status"></div><div class="buttons"></div><div class="error"></div></div>`;
+    const callStyles = document.createElement('style');
+    callStyles.textContent = `
+      .call-focus .box{padding:0 0 20px}
+      .call-focus .call-hero{padding:24px 20px 18px;text-align:center;background:color-mix(in srgb,var(--primary-color,#03a9f4) 12%,var(--ha-card-background,var(--card-background-color,#fff)))}
+      .call-focus .call-icon{display:flex;align-items:center;justify-content:center;width:52px;height:52px;margin:0 auto 12px;border-radius:50%;background:color-mix(in srgb,var(--primary-color,#03a9f4) 18%,var(--ha-card-background,var(--card-background-color,#fff)));color:var(--primary-color,#03a9f4)}
+      .call-focus .call-label{font-size:12px;font-weight:500;letter-spacing:.06em;text-transform:uppercase;color:var(--secondary-text-color)}
+      .call-focus h2{margin:3px 0;font-size:1.5em}
+      .call-focus .status{margin:0;color:var(--secondary-text-color)}
+      .call-focus .buttons{display:flex;flex-wrap:wrap;gap:10px;padding:18px 20px 0}
+      .call-focus button{min-height:44px;margin:0;flex:1 1 120px}
+      .call-focus button.ptt{flex:1 0 100%;min-height:60px}
+      .call-focus button.mode{background:var(--secondary-background-color,#e9edef);color:var(--primary-text-color)}
+      .call-focus .call-reminder{flex:1 0 100%;margin:0 0 6px;color:var(--secondary-text-color);font-size:.85em}
+      .call-focus details,.call-focus .error{margin:16px 20px 0}
+      .call-focus .error:empty{display:none}
+    `;
+    card.append(callStyles);
     const status = card.querySelector('.status');
-    status.textContent = ({idle:'Waiting for a kiosk call.', ringing:`${this._caller || 'Kiosk'} is calling.`, calling:`Calling ${this._caller || 'kiosk'}\u2026`, connecting:'Connecting audio\u2026', in_call:'Call connected. Keep this screen open.'})[this._state] || this._state;
+    status.textContent = ({idle:'Waiting for a kiosk call.', ringing:`${this._caller || 'Kiosk'} is calling.`, calling:`Calling ${this._caller || 'kiosk'}\u2026`, connecting:'Connecting audio\u2026', in_call:'Call connected.'})[this._state] || this._state;
     card.querySelector('.error').textContent = this._error || this._reason || '';
     const box = card.querySelector('.box');
     const buttons = card.querySelector('.buttons');
+    if (this._state === 'ringing' || this._state === 'in_call') {
+      card.classList.add('call-focus');
+      const heading = box.querySelector('h2');
+      const hero = document.createElement('div'); hero.className = 'call-hero';
+      const icon = document.createElement('ha-icon'); icon.setAttribute('icon', this._state === 'ringing' ? 'mdi:phone-incoming' : 'mdi:phone');
+      const iconWrap = document.createElement('div'); iconWrap.className = 'call-icon'; iconWrap.append(icon);
+      const label = document.createElement('div'); label.className = 'call-label'; label.textContent = this._state === 'ringing' ? 'Incoming call' : 'Connected';
+      const caller = document.createElement('h2'); caller.textContent = this._caller || 'Kiosk';
+      hero.append(iconWrap, label, caller, status);
+      heading.replaceWith(hero);
+    }
     const add = (label, fn, cls='') => { let b = document.createElement('button'); b.textContent = label; b.className = cls; b.disabled = this._busy; b.onclick = fn; buttons.append(b); };
     if (this._state === 'idle') {
       const roster = document.createElement('div');
@@ -82,7 +110,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
         this._mode = this._mode === 'ptt' ? 'handsfree' : 'ptt';
         if (this._mode === 'handsfree') this._setTalking(true);
         this._render();
-      });
+      }, 'mode');
       if (this._mode === 'ptt') {
         const ptt = document.createElement('button');
         ptt.className = 'ptt' + (this._talking ? ' active' : '');
@@ -96,11 +124,13 @@ class KioskPhoneIntercomCard extends HTMLElement {
         ptt.onkeydown = e => { if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) { e.preventDefault(); this._setTalking(true); } };
         ptt.onkeyup = e => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); this._setTalking(false); } };
         ptt.onblur = () => this._setTalking(false);
-        buttons.append(ptt);
+        buttons.insertBefore(ptt, buttons.firstChild);
       }
     }
     if (this._state === 'calling' || this._state === 'connecting' || this._state === 'in_call') add(this._state === 'calling' ? 'Cancel' : 'Hang up', () => this._hangup(), 'end');
     if (this._state === 'in_call') {
+      const reminder = document.createElement('p'); reminder.className = 'call-reminder'; reminder.textContent = 'Keep this screen open during the call.';
+      buttons.querySelector('button.ptt') ? buttons.insertBefore(reminder, buttons.children[1]) : buttons.insertBefore(reminder, buttons.firstChild);
       const details = document.createElement('details');
       const summary = document.createElement('summary'); summary.textContent = 'Audio diagnostics';
       const report = document.createElement('p'); report.className = 'diagnostics';
