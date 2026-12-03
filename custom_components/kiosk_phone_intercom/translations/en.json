@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Kiosk Satellite HomeAssistant Intercom",
-        "description": "Select the Home Assistant user and enter the shared intercom key. If multiple networks are enabled, choose the one your kiosks can reach. The kiosk LAN connection is unencrypted; see README.",
+        "description": "Select the Home Assistant user and enter the shared intercom key. If multiple networks are enabled, choose the one your kiosks can reach.",
         "data": {
           "key": "Shared intercom key",
           "port": "LAN listener port",

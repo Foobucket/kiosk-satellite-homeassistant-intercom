@@ -72,3 +72,16 @@ async def test_other_failed_responses_still_mark_kiosk_unreachable():
     peer.status, peer.intercom_port = 'ready', 8767
     await discovery.probe(peer)
     assert peer.status == 'unreachable' and peer.intercom_port == 0
+
+
+async def test_encryption_must_match_each_phone():
+    data = identity()
+    data['endpoint']['tls'] = True
+    session = Session([200], data)
+    coordinator = IdentityCoordinator()
+    encrypted, secure_peer = phone(coordinator, session, 'correct')
+    encrypted.bridge.tls = True
+    plain, plain_peer = phone(coordinator, session, 'correct')
+    await asyncio.gather(encrypted.probe(secure_peer), plain.probe(plain_peer))
+    assert secure_peer.status == 'ready'
+    assert plain_peer.status == 'tls'
