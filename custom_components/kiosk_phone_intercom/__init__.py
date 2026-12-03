@@ -21,6 +21,7 @@ from .dashboard import ensure_dashboard
 from .discovery import IdentityCoordinator, KioskDiscovery, safe_admin_origin
 from .mdns import Announcer, announcement
 from .network import async_available_networks
+from .tls import server_context
 from .notifications import mobile_notify_target
 from .notification_settings import notification_data
 
@@ -139,9 +140,11 @@ async def async_setup_entry(hass, entry):
                 'data': {'tag': notification_data(entry, call)['tag']},
             }, blocking=True)
 
+    tls = d.get('tls', False)
+    context = await hass.async_add_executor_job(server_context, local_ip) if tls else None
     bridge = Bridge(d['key'], local_ip, d['port'], virtual_id,
                     d['display_name'], publish, notify, management_url=lambda: management_target(hass, entry, local_ip),
-                    call_ended=clear_notification)
+                    call_ended=clear_notification, tls=tls, ssl_context=context)
     try:
         await bridge.start()
         packet = announcement(virtual_id, d['display_name'], local_ip, d['port'])

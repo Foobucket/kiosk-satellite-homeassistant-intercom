@@ -9,7 +9,7 @@ import secrets
 import time
 from dataclasses import dataclass, field
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, TraceConfig, WSMsgType, web
 from .auth import TokenVerifier, fingerprint, issue
 
 _LOGGER = logging.getLogger(__name__)
@@ -56,8 +56,11 @@ class Call:
 
 
 class Bridge:
-    def __init__(self, key, local_ip, port, virtual_id, display_name, publish, notify, management_url=None, call_ended=None):
+    def __init__(self, key, local_ip, port, virtual_id, display_name, publish, notify, management_url=None, call_ended=None, tls=False, ssl_context=None):
         self.key = key
+        self.tls = tls
+        self.ssl_context = ssl_context
+        self.intercom_port = port
         self.local_ip = str(ipaddress.IPv4Address(local_ip))
         self.port = port
         self.virtual_id = virtual_id
@@ -92,11 +95,26 @@ class Bridge:
         return app
 
     async def start(self):
-        self.session = ClientSession(timeout=ClientTimeout(total=4))
+        async def reject_redirect(_session, _context, _params):
+            # aiohttp WebSocket handshakes follow redirects by default.
+            # Never follow one with an intercom token in the URL.
+            raise ClientError('Intercom redirects are not allowed')
+        trace = TraceConfig()
+        trace.on_request_redirect.append(reject_redirect)
+        self.session = ClientSession(timeout=ClientTimeout(total=4), trace_configs=[trace])
         self.runner = web.AppRunner(self.app(), access_log=None)
         await self.runner.setup()
         try:
-            await web.TCPSite(self.runner, self.local_ip, self.port).start()
+            if self.tls and self.ssl_context is None:
+                raise ValueError('TLS requires a server certificate')
+            admin_site = web.TCPSite(self.runner, self.local_ip, self.port)
+            await admin_site.start()
+            self.port = admin_site._server.sockets[0].getsockname()[1]
+            self.intercom_port = self.port
+            if self.tls:
+                site = web.TCPSite(self.runner, self.local_ip, 0, ssl_context=self.ssl_context)
+                await site.start()
+                self.intercom_port = site._server.sockets[0].getsockname()[1]
         except Exception:
             await self.runner.cleanup()
             await self.session.close()
@@ -139,10 +157,12 @@ class Bridge:
         if not self._is_lan(request):
             raise web.HTTPForbidden()
         return web.json_response({'id': self.virtual_id, 'name': self.display_name, 'version': 'bridge-0.5',
-                                  'enabled': True, 'endpoint': {'port': self.port, 'tls': False},
+                                  'enabled': True, 'endpoint': {'port': self.intercom_port, 'tls': self.tls},
                                   'key': fingerprint(self.key), 'dnd': False, 'video': False})
 
     async def incoming(self, request):
+        if self.tls and not request.secure:
+            return web.json_response({'status': 'tls'}, status=426)
         if not self._is_lan(request):
             raise web.HTTPForbidden()
         try:
@@ -155,10 +175,12 @@ class Bridge:
             if (body.get('kind') != 'call' or not isinstance(call_id, str) or not 0 < len(call_id) <= 128
                 or not all(ch.isascii() and (ch.isalnum() or ch in '-_') for ch in call_id)
                 or not isinstance(sender, str) or not re.fullmatch(r'[A-Za-z0-9-]{1,48}', sender) or type(port) is not int or not 1 <= port <= 65535
-                or not isinstance(name, str) or len(name) > 128 or caller.get('tls', False) is not False):
+                or not isinstance(name, str) or len(name) > 128 or type(caller.get('tls', False)) is not bool):
                 raise ValueError('invalid invite')
         except (ValueError, TypeError, KeyError, asyncio.TimeoutError):
             raise web.HTTPBadRequest()
+        if caller.get('tls', False) != self.tls:
+            return web.json_response({'status': 'tls'}, status=409)
         if not self.verifier.verify(self._bearer(request), call_id, sender):
             raise web.HTTPForbidden()
         async with self.lock:
@@ -195,6 +217,8 @@ class Bridge:
             pass
 
     async def signal(self, request):
+        if self.tls and not request.secure:
+            return web.json_response({'status': 'tls'}, status=426)
         if not self._is_lan(request):
             raise web.HTTPForbidden()
         call_id = request.match_info['call_id']
@@ -225,9 +249,9 @@ class Bridge:
 
     async def _send_signal(self, c, action):
         token = issue(self.key, c.call_id, self.virtual_id, secrets.token_urlsafe(12))
-        url = f'http://{c.address}:{c.port}/api/intercom/call/{c.call_id}'
+        url = f'{"https" if self.tls else "http"}://{c.address}:{c.port}/api/intercom/call/{c.call_id}'
         try:
-            async with self.session.post(url, json={'action': action}, headers={'Authorization': 'Bearer ' + token}, allow_redirects=False) as response:
+            async with self.session.post(url, json={'action': action}, headers={'Authorization': 'Bearer ' + token}, allow_redirects=False, ssl=False if self.tls else True) as response:
                 return response.status == 200
         except Exception as err:
             _LOGGER.warning('Kiosk signal failed: %s', type(err).__name__)
@@ -256,11 +280,11 @@ class Bridge:
             self._publish_state()
         payload = {'call': c.call_id, 'kind': 'call',
                    'from': {'id': self.virtual_id, 'name': self.display_name,
-                            'address': self.local_ip, 'port': self.port, 'version': 'bridge-0.5'}}
+                            'address': self.local_ip, 'port': self.intercom_port, 'version': 'bridge-0.5', 'tls': self.tls}}
         signed = issue(self.key, c.call_id, self.virtual_id, secrets.token_urlsafe(12))
         try:
-            async with self.session.post(f'http://{c.address}:{c.port}/api/intercom/call',
-                json=payload, headers={'Authorization': 'Bearer ' + signed}, allow_redirects=False) as response:
+            async with self.session.post(f'{"https" if self.tls else "http"}://{c.address}:{c.port}/api/intercom/call',
+                json=payload, headers={'Authorization': 'Bearer ' + signed}, allow_redirects=False, ssl=False if self.tls else True) as response:
                 if response.status != 200:
                     raise ValueError('Kiosk refused the call')
                 raw = await response.content.read(16385)
@@ -284,8 +308,8 @@ class Bridge:
         token = issue(self.key, c.call_id, self.virtual_id, secrets.token_urlsafe(12))
         try:
             ws = await asyncio.wait_for(self.session.ws_connect(
-                f'http://{c.address}:{c.port}/api/intercom/audio/{c.call_id}',
-                params={'token': token}, max_msg_size=MAX_PCM, heartbeat=20), 5)
+                f'{"wss" if self.tls else "ws"}://{c.address}:{c.port}/api/intercom/audio/{c.call_id}',
+                params={'token': token}, max_msg_size=MAX_PCM, heartbeat=20, ssl=False if self.tls else True), 5)
             if self.call is not c or c.state != 'connecting':
                 await ws.close()
                 return
@@ -329,6 +353,8 @@ class Bridge:
             await c.socket.close()
 
     async def audio(self, request):
+        if self.tls and not request.secure:
+            return web.json_response({'status': 'tls'}, status=426)
         c = self.call
         if (not self._is_lan(request) or not c or request.remote != c.address or c.call_id != request.match_info['call_id']
             or c.state != 'connecting' or not self.verifier.verify(request.query.get('token', ''), c.call_id, c.caller_id)):

@@ -237,7 +237,7 @@ class KioskDiscovery:
                 status = 'off'
             elif data.get('key') != fingerprint(self.bridge.key):
                 status = 'key'
-            elif encrypted:
+            elif encrypted != getattr(self.bridge, 'tls', False):
                 status = 'tls'
             elif data.get('dnd'):
                 status = 'dnd'

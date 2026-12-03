@@ -25,19 +25,22 @@ The integration adds a virtual phone to your Kiosk Satellite intercom and create
 - An Android phone with the Home Assistant Companion app, notifications enabled, and a Home Assistant account.
 - A shared intercom key configured on your kiosks.
 
-**Privacy:** Calls between Kiosk Satellite and this integration are not encrypted. Use them only on a network you trust. To use the integration, **Encrypt communications** must be turned off in Kiosk Satellite's intercom settings; this also affects other intercom calls that use those settings.
+**Privacy:** Enable **Encrypt intercom communications** in the integration and **Encrypt communications** on every participating kiosk to protect kiosk signaling and audio with TLS. Like Kiosk Satellite, peers accept self-signed certificates without verifying their identity; the shared intercom key authenticates call requests, but TLS does not protect against an active network attacker impersonating a peer. Discovery is unencrypted. The connection between your phone and Home Assistant uses your Home Assistant connection settings.
 
 ## Get started
 
 1. In Home Assistant, open **Settings → Marketplace → Add from link** and enter `HeedfulCrayon/kiosk-satellite-homeassistant-intercom`. Connect GitHub if prompted, then install the integration. Alternatively, install the `kiosk_phone_intercom` integration folder in Home Assistant's `custom_components` folder and restart Home Assistant.
-2. On each kiosk, turn on **Remote Administration**, **Find other kiosks**, and **Intercom**. Set the same intercom key on each one and turn off **Encrypt communications** after reviewing the privacy note above.
+2. On each kiosk, turn on **Remote Administration**, **Find other kiosks**, and **Intercom**. Set the same intercom key on each one. Set **Encrypt communications** the same way on every kiosk and the phone integration.
 3. In Home Assistant, open **Settings → Devices & services → Add integration** and search for **Kiosk Satellite HomeAssistant Intercom**.
 4. Choose the Home Assistant user and Companion app notification entity for the phone. Enter the intercom key and a name for the phone. If Home Assistant offers a network choice, select the network your kiosks use.
-5. Open the new **Phone Intercom** dashboard in the Companion app. When your kiosks appear, select **Call** next to one and allow microphone access when asked. You can also call the phone from a kiosk and open the dashboard from the notification.
+5. On the phone device in Home Assistant, set **Encrypt intercom communications** to match your kiosks. It is off by default.
+6. Open the new **Phone Intercom** dashboard in the Companion app. When your kiosks appear, select **Call** next to one and allow microphone access when asked. You can also call the phone from a kiosk and open the dashboard from the notification.
 
 To add another phone, add the integration again and choose that phone's user, notification entity, and name. Use the suggested connection settings for each phone. The integration adds a new view to the shared dashboard, with its tab shown to the selected user.
 
 If you are updating from an earlier version, your saved settings and dashboard edits are kept. Existing dashboards are not deleted.
+
+To change encryption later, use the phone device’s **Encrypt intercom communications** switch in Home Assistant. Changing the setting reloads the phone integration and ends its active call. Encrypted calls use an additional automatically assigned TCP port on Home Assistant; kiosks must be able to reach it. The integration generates a temporary self-signed certificate when it starts.
 
 ## Using the intercom
 

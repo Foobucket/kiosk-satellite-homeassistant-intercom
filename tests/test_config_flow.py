@@ -38,7 +38,7 @@ async def test_single_network_is_automatic_and_port_conflicts_are_rejected():
     flow = flow_for([SimpleNamespace(data={'local_ip': '192.168.1.2', 'port': 8767})])
     with patch('custom_components.kiosk_phone_intercom.config_flow.async_available_networks', new_callable=AsyncMock, return_value={'lan': NETWORKS['lan']}):
         form = await flow.async_step_user()
-        assert 'network' not in {str(key) for key in form['data_schema'].schema}
+        assert not {'network', 'tls'} & {str(key) for key in form['data_schema'].schema}
         assert form['data_schema']({key: value for key, value in DATA.items() if key != 'port'})['port'] == 8768
         conflict = await flow.async_step_user({**DATA, 'port': 8767})
         assert conflict['errors']['port'] == 'port_in_use'
@@ -65,11 +65,13 @@ async def test_no_network_prevents_configuration():
 
 async def test_reconfigure_changes_network_without_losing_credentials():
     flow = flow_for()
-    entry = SimpleNamespace(data={'network': 'lan', 'key': 'secret'})
+    entry = SimpleNamespace(data={'network': 'lan', 'key': 'secret', 'tls': True})
     flow._get_reconfigure_entry = Mock(return_value=entry)
     flow.async_update_reload_and_abort = Mock(return_value={'type': 'abort'})
     with patch('custom_components.kiosk_phone_intercom.config_flow.async_available_networks', new_callable=AsyncMock, return_value=NETWORKS):
-        assert (await flow.async_step_reconfigure())['step_id'] == 'reconfigure'
+        form = await flow.async_step_reconfigure()
+        assert form['step_id'] == 'reconfigure'
+        assert 'tls' not in {str(key) for key in form['data_schema'].schema}
         assert (await flow.async_step_reconfigure({'network': 'stale'}))['errors']['base'] == 'invalid_network'
         await flow.async_step_reconfigure({'network': 'iot'})
         flow.async_update_reload_and_abort.assert_called_once_with(entry, data_updates={'network': 'iot'})
