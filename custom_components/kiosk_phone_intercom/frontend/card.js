@@ -13,6 +13,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
     this._nextPlay = 0; this._sourcePos = 0; this._talkEpoch = 0;
     this._metrics = {rtt: null, micDrops: 0, playbackRestarts: 0, playbackDrops: 0}; this._lastMetricUpdate = 0;
     this._mode = 'ptt'; this._talking = false; this._talkReady = false; this._talkQueue = Promise.resolve(); this._callId = '';
+    this._inviteStatus = '';
     this._onBlur = () => { if (this._mode === 'ptt') this._setTalking(false); };
     this._onVisibility = () => { if (document.hidden && this._audio) this._hangup(); };
     this._render();
@@ -44,12 +45,15 @@ class KioskPhoneIntercomCard extends HTMLElement {
     if (e.type === 'audio') { this._play(e.pcm); return; }
     if (e.type === 'state') {
       const previous = this._state, previousCaller = this._caller, previousCall = this._callId;
+      const previousInviteStatus = this._inviteStatus;
       this._state = e.state; this._caller = e.caller; this._callId = e.call_id || '';
+      this._inviteStatus = e.invite_status || '';
       this._kiosks = Array.isArray(e.kiosks) ? e.kiosks : []; this._reason = e.reason || '';
       if (e.state === 'idle' && previous !== 'idle') this._closeAudio();
       if (e.state === 'in_call' && previous !== 'in_call' && this._mode === 'handsfree') this._setTalking(true);
       // Discovery refreshes must never replace a held push-to-talk button.
-      if (e.state === 'idle' || previous !== e.state || previousCaller !== e.caller || previousCall !== this._callId) this._render();
+      if (e.state === 'idle' || previous !== e.state || previousCaller !== e.caller ||
+          previousCall !== this._callId || previousInviteStatus !== this._inviteStatus) this._render();
     }
   }
   _render() {
@@ -77,6 +81,11 @@ class KioskPhoneIntercomCard extends HTMLElement {
     card.querySelector('.error').textContent = this._error || this._reason || '';
     const box = card.querySelector('.box');
     const buttons = card.querySelector('.buttons');
+    if (this._state === 'calling' && this._inviteStatus === 'ringing') {
+      status.textContent = `${this._caller || 'Kiosk'} is ringing. Answer on the kiosk. On a supported Echo Dot, press the Action button.`;
+    } else if (this._state === 'calling' && this._inviteStatus === 'auto') {
+      status.textContent = `${this._caller || 'Kiosk'} will answer automatically after its countdown.`;
+    }
     if (this._state === 'ringing' || this._state === 'in_call') {
       card.classList.add('call-focus');
       const heading = box.querySelector('h2');

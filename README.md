@@ -46,6 +46,8 @@ To change encryption later, use the phone device’s **Encrypt intercom communic
 
 ## Using the intercom
 
+When you call a kiosk, the phone shows whether someone needs to answer there or the kiosk will answer automatically after its countdown. **No answer** means the kiosk did not pick up. **Unable to connect audio** means it answered but the audio connection failed.
+
 When a kiosk calls, open the Phone Intercom dashboard to answer or decline.
 
 ![Incoming call from the Kitchen kiosk with Answer and Decline buttons](docs/images/phone-intercom-incoming-call.jpg)

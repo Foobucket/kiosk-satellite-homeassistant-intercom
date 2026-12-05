@@ -176,7 +176,7 @@ async def main():
             if not bearer.startswith('Bearer ') or not verifier.verify(bearer[7:], body['call'], bridge.virtual_id):
                 raise web.HTTPForbidden()
             mock_data['invite'] = body
-            return web.json_response({'status':'ringing','video':False})
+            return web.json_response({'status':'auto','video':False})
         async def on_audio(request):
             if not verifier.verify(request.query.get('token',''), request.match_info['call'], bridge.virtual_id):
                 raise web.HTTPForbidden()
@@ -287,6 +287,8 @@ async def main():
                         await asyncio.sleep(.05)
                     assert bridge.discovery.peers['kiosk123'].status=='ready'
                     await phone.send_json({'id':6,'type':'kiosk_phone_intercom/call','kiosk_id':'kiosk123'})
+                    mode_event = await next_matching(phone, lambda x: x.get('event', {}).get('invite_status') == 'auto')
+                    assert mode_event['event']['state'] == 'calling'
                     result=await next_matching(phone,lambda x:x.get('id')==6 and x.get('type')=='result')
                     assert result['success'], result
                     call_id=mock_data['invite']['call']
@@ -312,7 +314,7 @@ async def main():
                         msg = await next_matching(phone, lambda x: x.get('id') in pending and x.get('type')=='result')
                         assert msg['success'], msg
                         pending.remove(msg['id'])
-                    await phone.send_json({'id':11,'type':'kiosk_phone_intercom/action','action':'hangup'})
+                    await phone.send_json({'id':11,'type':'kiosk_phone_intercom/action','action':'hangup','call_id':call_id})
                     assert (await next_matching(phone,lambda x:x.get('id')==11 and x.get('type')=='result'))['success']
             # Simulate a 0.2 upgrade with a previously generated, edited dashboard.
             saved_data = dict(entry.data)

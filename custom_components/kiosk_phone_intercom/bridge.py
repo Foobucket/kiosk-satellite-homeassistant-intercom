@@ -66,6 +66,7 @@ class Call:
     send_lock: object = field(default_factory=asyncio.Lock)
     send_waiters: int = 0
     outgoing: bool = False
+    invite_status: str | None = None
 
 
 class Bridge:
@@ -94,8 +95,11 @@ class Bridge:
 
     def snapshot(self):
         c = self.call
-        return {"state": c.state if c else "idle", "caller": c.name if c else "", "call_id": c.call_id if c else "",
-                "reason": self.last_reason if not c else "", "kiosks": self.discovery.snapshot() if self.discovery else []}
+        state = {"state": c.state if c else "idle", "caller": c.name if c else "", "call_id": c.call_id if c else "",
+                 "reason": self.last_reason if not c else "", "kiosks": self.discovery.snapshot() if self.discovery else []}
+        if c and c.state == "calling" and c.invite_status:
+            state["invite_status"] = c.invite_status
+        return state
 
     def _publish_state(self):
         self.publish({"type": "state", **self.snapshot()}, None)
@@ -323,6 +327,9 @@ class Bridge:
             # A disconnect may have raced the invite; cancel after it was accepted.
             await self._send_signal(c, 'cancel')
             raise ValueError('Call ended before the kiosk responded')
+        if c.state == 'calling':
+            c.invite_status = status
+            self._publish_state()
 
     async def _connect_outgoing(self, c):
         token = issue(self.key, c.call_id, self.virtual_id, secrets.token_urlsafe(12))

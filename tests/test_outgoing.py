@@ -38,6 +38,8 @@ async def outgoing_env(monkeypatch):
         if not verifier.verify(auth, body['call'], 'phone-test'):
             raise web.HTTPForbidden()
         peer['invite'] = body
+        if 'invite_started' in state:
+            state['invite_started'].set()
         if state['invite_gate'] is not None:
             await state['invite_gate'].wait()
         if 'invite_chunks' in state:
@@ -122,9 +124,12 @@ async def test_outgoing_answer_audio_and_hangup(outgoing_env, invite_status):
     call = bridge.call.call_id
     assert peer['invite']['from']['id'] == 'phone-test' and peer['invite']['from']['port'] == bridge.port
     assert bridge.snapshot()['state'] == 'calling'
+    assert bridge.snapshot()['invite_status'] == invite_status
+    assert events[-1][0]['invite_status'] == invite_status
     assert (await answer(bridge,call,client)).status == 200
     assert '"on": false' in (await asyncio.wait_for(received.get(),2))
     assert bridge.snapshot()['state'] == 'in_call'
+    assert 'invite_status' not in bridge.snapshot()
     pcm = b'\x12\x00\x34\x00'
     await peer['ws'].send_bytes(pcm)
     for _ in range(100):
@@ -137,6 +142,24 @@ async def test_outgoing_answer_audio_and_hangup(outgoing_env, invite_status):
     assert await asyncio.wait_for(received.get(),2) == pcm
     await bridge.end(owner=owner)
     assert actions[-1]=='hangup' and bridge.snapshot()['state']=='idle'
+    assert 'invite_status' not in bridge.snapshot()
+
+
+async def test_early_answer_before_invite_response_keeps_connected_state(outgoing_env):
+    bridge, _, peer, state, client, received, _, events = outgoing_env
+    state.update(invite_started=asyncio.Event(), invite_gate=asyncio.Event(), invite_status='auto')
+    dialing = asyncio.create_task(bridge.place_call(object(), 'living-room'))
+    try:
+        await asyncio.wait_for(state['invite_started'].wait(), 2)
+        assert bridge.snapshot()['state'] == 'calling'
+        assert 'invite_status' not in bridge.snapshot()
+        assert (await answer(bridge, peer['invite']['call'], client)).status == 200
+        await asyncio.wait_for(received.get(), 2)
+    finally:
+        state['invite_gate'].set()
+        await dialing
+    assert bridge.snapshot()['state'] == 'in_call'
+    assert all('invite_status' not in event for event, _ in events)
 
 
 async def test_unanswered_outgoing_call_reports_no_answer(outgoing_env):
