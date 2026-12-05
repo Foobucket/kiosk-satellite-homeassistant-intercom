@@ -278,7 +278,7 @@ class Bridge:
             _LOGGER.warning('Kiosk signal failed: %s', type(err).__name__)
             return False
 
-    async def place_call(self, owner, kiosk_id):
+    async def place_call(self, owner, kiosk_id, *, still_subscribed=None):
         if not self.discovery:
             raise ValueError('Kiosk discovery is unavailable')
         peer = self.discovery.peers.get(kiosk_id)
@@ -288,6 +288,8 @@ class Bridge:
         if self.discovery.peers.get(kiosk_id) is not peer or peer.status != 'ready':
             raise ValueError(f'Kiosk is not ready: {peer.status}')
         async with self.lock:
+            if still_subscribed is not None and not still_subscribed():
+                raise ValueError('The intercom card was closed before the call started')
             if self.call:
                 raise ValueError('Another call is already active')
             self.last_reason = ''

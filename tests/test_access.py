@@ -1,5 +1,5 @@
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import ANY, AsyncMock
 import pytest
 from custom_components.kiosk_phone_intercom import ws_subscribe, ws_action, ws_audio, ws_talk, ws_call
 
@@ -47,7 +47,7 @@ async def test_authorized_user_must_subscribe_and_can_answer(env):
     await ws_talk.__wrapped__(hass, conn, {'id':5,'on':True})
     bridge.set_talk.assert_awaited_once_with(conn, True, 0)
     await ws_call.__wrapped__(hass, conn, {'id':6,'kiosk_id':'kitchen'})
-    bridge.place_call.assert_awaited_once_with(conn, 'kitchen')
+    bridge.place_call.assert_awaited_once_with(conn, 'kitchen', still_subscribed=ANY)
     conn.subscriptions[2]()
     assert not active['subscribers']
 

@@ -313,11 +313,14 @@ async def ws_call(hass, connection, msg):
     active = get_active(hass, connection, msg)
     if not active:
         return
-    if connection not in active['subscribers']:
+    subscribers = active['subscribers']
+    subscription = subscribers.get(connection)
+    if subscription is None:
         connection.send_error(msg['id'], 'not_subscribed', 'Open the intercom card first')
         return
     try:
-        await active['bridge'].place_call(connection, msg['kiosk_id'])
+        await active['bridge'].place_call(
+            connection, msg['kiosk_id'], still_subscribed=lambda: subscribers.get(connection) is subscription)
     except (ValueError, ConnectionError) as exc:
         connection.send_error(msg['id'], 'call_error', str(exc))
         return

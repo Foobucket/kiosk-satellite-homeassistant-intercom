@@ -2,8 +2,11 @@
 import asyncio
 import base64
 import secrets
+from types import SimpleNamespace
+from unittest.mock import Mock
 import pytest
 from aiohttp import ClientSession, web, WSMsgType
+from custom_components.kiosk_phone_intercom import ws_call, ws_subscribe
 from custom_components.kiosk_phone_intercom.auth import TokenVerifier, fingerprint, issue
 from custom_components.kiosk_phone_intercom.bridge import Bridge, MAX_KIOSK_JSON
 from custom_components.kiosk_phone_intercom.discovery import KioskDiscovery, Peer
@@ -23,6 +26,9 @@ async def outgoing_env(monkeypatch):
     peer = {'port':0, 'ws':None, 'invite':None}
 
     async def identity(request):
+        if 'probe_started' in state:
+            state['probe_started'].set()
+            await state['probe_gate'].wait()
         return web.json_response({'id':'living-room', 'name':'Living Room', 'enabled':state['enabled'],
             'key':state['key'], 'dnd':state['dnd'], 'endpoint':{'port':peer['port'], 'tls':state['tls']}})
 
@@ -242,3 +248,31 @@ async def test_disconnect_during_invite_sends_cancel_after_accept(outgoing_env):
         await task
     assert actions == ['cancel', 'cancel']
     assert bridge.call is None
+
+
+@pytest.mark.parametrize('reopen', [False, True])
+async def test_leaving_card_during_identity_check_prevents_invite(outgoing_env, reopen):
+    bridge, _, peer, state, *_ = outgoing_env
+    state.update(probe_started=asyncio.Event(), probe_gate=asyncio.Event())
+    connection = Mock(subscriptions={})
+    connection.user.id = 'allowed'
+    active = {'bridge': bridge, 'entry': SimpleNamespace(data={'user_id': 'allowed'}), 'subscribers': {}}
+    hass = SimpleNamespace(data={'kiosk_phone_intercom': {'entries': {'phone': active}}})
+    ws_subscribe(hass, connection, {'id': 1, 'entry_id': 'phone'})
+    command = {'id': 2, 'entry_id': 'phone', 'kiosk_id': 'living-room'}
+    dialing = asyncio.create_task(ws_call.__wrapped__(hass, connection, command))
+    try:
+        await asyncio.wait_for(state['probe_started'].wait(), 2)
+        connection.subscriptions.pop(1)()
+        if reopen:
+            ws_subscribe(hass, connection, {'id': 3, 'entry_id': 'phone'})
+    finally:
+        state['probe_gate'].set()
+        await dialing
+    assert bridge.call is None
+    assert peer['invite'] is None
+    connection.send_error.assert_called_once_with(2, 'call_error', 'The intercom card was closed before the call started')
+    if reopen:
+        await ws_call.__wrapped__(hass, connection, {**command, 'id': 4})
+        assert peer['invite'] is not None
+        connection.send_result.assert_called_with(4)
