@@ -174,6 +174,23 @@ async def test_stale_cleanup_cannot_end_a_new_call(setup_peer):
     assert bridge.call.call_id == 'second'
 
 
+async def test_stale_card_actions_cannot_answer_or_end_a_new_call(setup_peer):
+    bridge, base, port, signals, _, _, client = setup_peer
+    owner = object()
+    await invite(client, base, port, call='first')
+    await bridge.end(notify_peer=False)
+    await invite(client, base, port, call='second')
+    with pytest.raises(ValueError, match='call has ended'):
+        await bridge.answer(owner, call_id='first')
+    with pytest.raises(ValueError, match='call has ended'):
+        await bridge.end(owner=owner, call_id='first')
+    assert bridge.call.call_id == 'second' and bridge.call.state == 'ringing'
+    assert signals == []
+    await bridge.answer(owner, call_id='second')
+    await bridge.end(owner=owner, call_id='second')
+    assert [message['action'] for message, _ in signals] == ['answer', 'hangup']
+
+
 async def test_any_valid_kiosk_can_call_but_bad_key_cannot(setup_peer):
     bridge, base, port, signals, _, _, client = setup_peer
     response = await invite(client, base, port, call='another', sender='living-room')

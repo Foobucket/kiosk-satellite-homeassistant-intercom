@@ -168,29 +168,35 @@ class KioskPhoneIntercomCard extends HTMLElement {
     });
   }
   async _act(action) {
+    const callId = this._callId;
     this._busy = true; this._error = ''; this._render();
-    try { await this._hass.callWS({type:'kiosk_phone_intercom/action', ...this._target(), action}); }
+    try { await this._hass.callWS({type:'kiosk_phone_intercom/action', ...this._target(), action, call_id:callId}); }
     catch(e) { this._error = e.message || String(e); }
     finally { this._busy = false; this._render(); }
   }
   async _answer() {
+    const callId = this._callId;
     this._busy = true; this._error = ''; this._render();
     try {
-      await this._prepareAudio('ringing');
-      await this._hass.callWS({type:'kiosk_phone_intercom/action', ...this._target(), action:'answer'});
+      await this._prepareAudio('ringing', callId);
+      await this._hass.callWS({type:'kiosk_phone_intercom/action', ...this._target(), action:'answer', call_id:callId});
     } catch(e) { this._error = e.message || String(e); this._closeAudio(); }
     finally { this._busy = false; this._render(); }
   }
-  async _prepareAudio(expectedState) {
+  async _prepareAudio(expectedState, callId = this._callId) {
     if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) throw new Error('Microphone requires a secure HTTPS connection.');
+    const generation = ++this._audioGeneration;
+    const stillCurrent = () => this.isConnected && this._state === expectedState &&
+      this._callId === callId && this._audioGeneration === generation;
     const stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true, autoGainControl:true}});
-    if (!this.isConnected || this._state !== expectedState) { stream.getTracks().forEach(t => t.stop()); throw new Error('Call state changed. Please try again.'); }
+    if (!stillCurrent()) { stream.getTracks().forEach(t => t.stop()); throw new Error('Call state changed. Please try again.'); }
+    this._audio = {stream};
     const ctx = new AudioContext();
-    this._audioGeneration++;
+    this._audio.ctx = ctx;
     this._inflight = 0; this._audioQueue = [];
     this._metrics = {rtt: null, micDrops: 0, playbackRestarts: 0, playbackDrops: 0}; this._lastMetricUpdate = 0;
-    this._audio = {stream, ctx};
     await ctx.resume();
+    if (!stillCurrent()) throw new Error('Call state changed. Please try again.');
     const source = ctx.createMediaStreamSource(stream);
     const processor = ctx.createScriptProcessor(4096, 1, 1);
     const silence = ctx.createGain(); silence.gain.value = 0;
@@ -295,7 +301,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
     if (!a) return;
     if (a.processor) { a.processor.onaudioprocess = null; a.processor.disconnect(); }
     a.source?.disconnect(); a.silence?.disconnect(); a.stream.getTracks().forEach(t=>t.stop());
-    a.ctx.close().catch(()=>{});
+    a.ctx?.close().catch(()=>{});
   }
 }
 customElements.define('kiosk-phone-intercom-card', KioskPhoneIntercomCard);

@@ -323,9 +323,15 @@ class Bridge:
                 self.last_reason = 'Unable to connect audio'
                 await self.end(notify_peer=True, expected=c)
 
-    async def answer(self, owner):
+    def _call_for_action(self, call_id):
+        c = self.call
+        if call_id is not None and (c is None or c.call_id != call_id):
+            raise ValueError('This call has ended')
+        return c
+
+    async def answer(self, owner, call_id=None):
         async with self.lock:
-            c = self.call
+            c = self._call_for_action(call_id)
             if not c or c.state != 'ringing':
                 raise ValueError('No call is ringing')
             c.owner = owner
@@ -337,9 +343,9 @@ class Bridge:
             await self.end(notify_peer=False, expected=c)
             raise ValueError('The kiosk did not accept the answer')
 
-    async def end(self, notify_peer=True, action=None, owner=None, expected=None):
+    async def end(self, notify_peer=True, action=None, owner=None, expected=None, call_id=None):
         async with self.lock:
-            c = self.call
+            c = self._call_for_action(call_id)
             if not c or (expected is not None and c is not expected):
                 return
             if owner is not None and c.owner is not None and c.owner is not owner:

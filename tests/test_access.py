@@ -41,7 +41,7 @@ async def test_authorized_user_must_subscribe_and_can_answer(env):
     ws_subscribe(hass, conn, {'id':2})
     assert conn.events[-1][1]['state'] == 'idle'
     await ws_action.__wrapped__(hass, conn, {'id':3,'action':'answer'})
-    bridge.answer.assert_awaited_once_with(conn)
+    bridge.answer.assert_awaited_once_with(conn, call_id=None)
     await ws_audio.__wrapped__(hass, conn, {'id':4,'pcm':'AAA='})
     bridge.send_pcm.assert_awaited_once_with(conn, 'AAA=', 0)
     await ws_talk.__wrapped__(hass, conn, {'id':5,'on':True})
@@ -62,8 +62,10 @@ async def test_multiple_phones_route_independently_and_enforce_authorization(env
     conn = Connection('allowed')
     ws_subscribe(hass, conn, {'id': 1, 'entry_id': 'first'})
     ws_subscribe(hass, conn, {'id': 2, 'entry_id': 'second'})
-    await ws_action.__wrapped__(hass, conn, {'id': 3, 'entry_id': 'second', 'action': 'answer'})
-    second_bridge.answer.assert_awaited_once_with(conn)
+    await ws_action.__wrapped__(hass, conn, {'id': 3, 'entry_id': 'second', 'action': 'answer', 'call_id': 'incoming'})
+    second_bridge.answer.assert_awaited_once_with(conn, call_id='incoming')
+    await ws_action.__wrapped__(hass, conn, {'id': 8, 'entry_id': 'second', 'action': 'decline', 'call_id': 'incoming'})
+    second_bridge.end.assert_awaited_once_with(owner=conn, call_id='incoming')
     first_bridge.answer.assert_not_awaited()
     conn.subscriptions[1]()
     assert conn not in first['subscribers'] and conn in second['subscribers']

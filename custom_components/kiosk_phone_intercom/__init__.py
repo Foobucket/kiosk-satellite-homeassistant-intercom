@@ -254,7 +254,9 @@ def ws_subscribe(hass, connection, msg):
     connection.send_event(message_id, {'type': 'state', **active['bridge'].snapshot()})
 
 
-@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/action', probatio.Required('action'): str, probatio.Optional('entry_id'): str, probatio.Optional('dashboard_path'): str})
+@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/action', probatio.Required('action'): str,
+                                  probatio.Optional('call_id'): str, probatio.Optional('entry_id'): str,
+                                  probatio.Optional('dashboard_path'): str})
 @websocket_api.async_response
 async def ws_action(hass, connection, msg):
     active = get_active(hass, connection, msg)
@@ -266,9 +268,9 @@ async def ws_action(hass, connection, msg):
     try:
         action = msg['action']
         if action == 'answer':
-            await active['bridge'].answer(connection)
+            await active['bridge'].answer(connection, call_id=msg.get('call_id'))
         elif action in ('decline', 'hangup'):
-            await active['bridge'].end(owner=connection)
+            await active['bridge'].end(owner=connection, call_id=msg.get('call_id'))
         else:
             raise ValueError('Unknown action')
     except ValueError as exc:
