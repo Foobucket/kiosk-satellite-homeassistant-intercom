@@ -389,11 +389,25 @@ async def main():
                     await ws.send_json({'id':3, 'type':'kiosk_phone_intercom/subscribe'})
                     result = await next_matching(ws, lambda x:x.get('id') == 3 and x.get('type') == 'result')
                     assert not result['success'] and result['error']['code'] == 'entry_required', result
+                    path = second.data['managed_dashboard']
+                    await ws.send_json({'id':4, 'type':'lovelace/config', 'url_path':path})
+                    config = (await next_matching(ws, lambda x:x.get('id') == 4))['result']
+                    assert config['kiosk_phone_intercom_owner'] == second.data['dashboard_owner']
+                    await ws.send_json({'id':5, 'type':'lovelace/config/save', 'url_path':path, 'config':config})
+                    assert (await next_matching(ws, lambda x:x.get('id') == 5))['success']
             assert await hass.config_entries.async_unload(second.entry_id)
             assert entry.entry_id in hass.data['kiosk_phone_intercom']['entries']
-            print('PASS: setup, dashboard preservation, upgrade, multiple phone routing and unloading, calls and audio')
+            assert len((await shared_dashboard.async_load(False))['views']) == 2
+            await hass.config_entries.async_remove(second.entry_id)
+            assert [v['title'] for v in (await shared_dashboard.async_load(False))['views']] == ['Test Phone']
+            await hass.config_entries.async_remove(entry.entry_id)
+            assert path not in hass.data[LOVELACE_DATA].dashboards
+            assert (await existing.async_load(False))['views'][0]['title'] == 'Existing view'
+            assert (await dashboard.async_load(False))['views'][0]['title'] == 'User edited'
+            print('PASS: setup, dashboard preservation and removal, upgrade, multiple phone routing, calls and audio')
         finally:
-            await hass.config_entries.async_unload(entry.entry_id)
+            if hass.config_entries.async_get_entry(entry.entry_id):
+                await hass.config_entries.async_unload(entry.entry_id)
             await kiosk_advertiser.stop()
             await runner.cleanup()
             await hass.async_stop(force=True)

@@ -40,6 +40,8 @@ To add another phone, add the integration again and choose that phone's user, no
 
 If you are updating from an earlier version, your saved settings and dashboard edits are kept. Existing dashboards are not deleted.
 
+Removing a phone from **Settings → Devices & services** also removes its original, unedited view. After the last phone is removed, the integration can delete the empty dashboard it created. It keeps edited views, custom dashboard content, and older dashboards whose ownership it cannot verify.
+
 To change encryption later, use the phone device’s **Encrypt intercom communications** switch in Home Assistant. Changing the setting reloads the phone integration and ends its active call. Encrypted calls use an additional automatically assigned TCP port on Home Assistant; kiosks must be able to reach it. The integration generates a temporary self-signed certificate when it starts.
 
 ## Using the intercom

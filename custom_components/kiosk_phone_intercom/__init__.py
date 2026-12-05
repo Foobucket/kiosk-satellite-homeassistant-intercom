@@ -17,7 +17,7 @@ from homeassistant.helpers import config_validation as cv
 
 from .bridge import Bridge, LAN_NETWORKS
 from .const import DO_NOT_DISTURB, DOMAIN, NAME
-from .dashboard import ensure_dashboard
+from .dashboard import ensure_dashboard, remove_dashboard_view
 from .discovery import IdentityCoordinator, KioskDiscovery, safe_admin_origin
 from .mdns import Announcer, announcement
 from .network import async_available_networks
@@ -192,6 +192,10 @@ async def async_unload_entry(hass, entry):
         await active['discovery'].stop()
         await active['bridge'].stop()
     return True
+
+
+async def async_remove_entry(hass, entry):
+    await remove_dashboard_view(hass, entry)
 
 
 def get_active(hass, connection, msg, *, management=False):
