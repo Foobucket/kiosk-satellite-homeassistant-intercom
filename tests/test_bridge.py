@@ -164,6 +164,16 @@ async def test_missed_call_signals_and_releases_state(setup_peer):
     assert signals[-1][0] == {'action': 'missed'}
 
 
+async def test_answer_without_audio_reports_connection_timeout(setup_peer):
+    bridge, base, port, signals, events, _, client = setup_peer
+    await invite(client, base, port)
+    await bridge.answer(object())
+    await bridge._expire(bridge.call, 0, 'hangup')
+    assert signals[-1][0] == {'action': 'hangup'}
+    assert events[-1][0]['state'] == 'idle'
+    assert events[-1][0]['reason'] == 'Unable to connect audio'
+
+
 async def test_stale_cleanup_cannot_end_a_new_call(setup_peer):
     bridge, base, port, signals, _, _, client = setup_peer
     await invite(client, base, port, call='first')
@@ -213,6 +223,24 @@ async def test_talk_state_is_sent_only_by_call_owner(setup_peer):
         assert (await ws.receive_json()) == {'type':'talk', 'on':True}
         await bridge.set_talk(owner, False)
         assert (await ws.receive_json()) == {'type':'talk', 'on':False}
+
+
+async def test_audio_disconnect_on_first_frame_releases_phone(setup_peer, monkeypatch):
+    bridge, base, port, signals, _, _, client = setup_peer
+    await invite(client, base, port)
+    await bridge.answer(object())
+
+    async def disconnected(socket, message):
+        raise ConnectionResetError
+
+    monkeypatch.setattr(web.WebSocketResponse, 'send_json', disconnected)
+    async with client.ws_connect(base + '/api/intercom/audio/call1', params={'token': token('call1')}) as ws:
+        await asyncio.wait_for(ws.receive(), 2)
+
+    assert bridge.snapshot()['reason'] == 'Audio connection lost'
+    assert signals[-1][0] == {'action': 'hangup'}
+    response = await invite(client, base, port, call='next-call')
+    assert (await response.json())['status'] == 'ringing'
 
 
 async def test_audio_is_dropped_when_talk_is_released(setup_peer):

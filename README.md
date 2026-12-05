@@ -71,9 +71,10 @@ The intercom carries audio only. It is not a background calling service, and not
 ## If something isn't working
 
 - **A kiosk or phone doesn't appear:** Check that the kiosk's discovery and intercom settings are enabled, that it uses the same key, and that it can reach Home Assistant. Allow a little time for devices to appear.
+- **A screenless kiosk rings and nobody picks up.** Check **Answer mode** on the kiosk's remote admin **Intercom** tab. In **Ring** mode, press the Action button on a supported Echo Dot running Kiosk Satellite. For unattended pickup, select **Answer automatically**. The kiosk chimes and waits three seconds before connecting. [Kiosk Satellite intercom settings](https://github.com/jxlarrea/kiosk-satellite/blob/main/docs/intercom.md#a-call-coming-in) · [Echo Dot button guide](https://github.com/jxlarrea/kiosk-satellite/blob/main/docs/echo-dot.md#the-buttons)
 - **You don't receive a notification:** Check notification permission in the Companion app and make sure you selected the correct phone during setup.
 - **You can't be heard:** Allow microphone access, keep the intercom view open, and hold the talk button or switch to hands-free. Check the kiosk's microphone and talk settings too.
-- **The dashboard doesn't appear:** Check Home Assistant's notifications for a Phone Intercom setup message. Existing dashboard views are not overwritten.
+- **The dashboard doesn't appear.** Check Home Assistant's notifications for a Phone Intercom setup message. If you manage Lovelace resources in YAML, add `/kiosk_phone_intercom/card.js` to your existing `lovelace.resources` list with `type: module`, reload the resources, then reload the integration. To restore a card on an existing phone view, add a Manual card with `type: custom:kiosk-phone-intercom-card`. If the same user has several phones, set the card's `entry_id` to the value in that phone's management page URL.
 
 ## About Kiosk Satellite
 

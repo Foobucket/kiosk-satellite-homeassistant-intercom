@@ -5,7 +5,7 @@ import secrets
 import pytest
 from aiohttp import ClientSession, web, WSMsgType
 from custom_components.kiosk_phone_intercom.auth import TokenVerifier, fingerprint, issue
-from custom_components.kiosk_phone_intercom.bridge import Bridge
+from custom_components.kiosk_phone_intercom.bridge import Bridge, MAX_KIOSK_JSON
 from custom_components.kiosk_phone_intercom.discovery import KioskDiscovery, Peer
 
 KEY = 'not-a-real-key'
@@ -34,7 +34,15 @@ async def outgoing_env(monkeypatch):
         peer['invite'] = body
         if state['invite_gate'] is not None:
             await state['invite_gate'].wait()
-        return web.json_response({'status':'ringing', 'video':False})
+        if 'invite_chunks' in state:
+            response = web.StreamResponse()
+            await response.prepare(request)
+            first, second = state['invite_chunks']
+            await response.write(first)
+            await asyncio.sleep(0.02)
+            await response.write(second)
+            return response
+        return web.json_response({'status':state.get('invite_status', 'ringing'), 'video':False})
 
     async def signal(request):
         auth = request.headers.get('Authorization','').removeprefix('Bearer ')
@@ -79,8 +87,28 @@ async def answer(bridge, call, client, action='answer'):
                              headers={'Authorization':'Bearer '+signed}, json={'action':action})
 
 
-async def test_outgoing_answer_audio_and_hangup(outgoing_env):
-    bridge, discovery, peer, _, client, received, actions, events = outgoing_env
+async def test_fragmented_invite_response_at_size_limit(outgoing_env):
+    bridge, _, _, state, *_ = outgoing_env
+    reply = b'{"status":"ringing"}'.ljust(MAX_KIOSK_JSON)
+    state['invite_chunks'] = (reply[:5], reply[5:])
+    await bridge.place_call(object(), 'living-room')
+    assert bridge.snapshot()['state'] == 'calling'
+
+
+async def test_chunked_invite_response_over_size_limit_ends_call(outgoing_env):
+    bridge, _, _, state, *_ = outgoing_env
+    # Even a complete JSON object in the first chunk is subject to the full limit.
+    state['invite_chunks'] = (b'{"status":"ringing"}'.ljust(MAX_KIOSK_JSON), b' ')
+    with pytest.raises(ValueError, match='Could not start the kiosk call') as exc:
+        await bridge.place_call(object(), 'living-room')
+    assert str(exc.value.__cause__) == 'Kiosk response too large'
+    assert bridge.call is None
+
+
+@pytest.mark.parametrize('invite_status', ['ringing', 'auto'])
+async def test_outgoing_answer_audio_and_hangup(outgoing_env, invite_status):
+    bridge, discovery, peer, state, client, received, actions, events = outgoing_env
+    state['invite_status'] = invite_status
     owner=object()
     await discovery.probe(discovery.peers['living-room'])
     assert discovery.snapshot()[0]['status'] == 'ready'
@@ -103,6 +131,16 @@ async def test_outgoing_answer_audio_and_hangup(outgoing_env):
     assert await asyncio.wait_for(received.get(),2) == pcm
     await bridge.end(owner=owner)
     assert actions[-1]=='hangup' and bridge.snapshot()['state']=='idle'
+
+
+async def test_unanswered_outgoing_call_reports_no_answer(outgoing_env):
+    bridge, _, peer, _, _, _, actions, events = outgoing_env
+    await bridge.place_call(object(), 'living-room')
+    await bridge._expire(bridge.call, 0, 'cancel')
+    assert actions == ['cancel']
+    assert peer['ws'] is None
+    assert events[-1][0]['state'] == 'idle'
+    assert events[-1][0]['reason'] == 'No answer'
 
 
 async def test_outgoing_cancel_decline_and_bad_key(outgoing_env):

@@ -14,8 +14,21 @@ from .auth import TokenVerifier, fingerprint, issue
 
 _LOGGER = logging.getLogger(__name__)
 MAX_PCM = 8192
+MAX_KIOSK_JSON = 16384
 LAN_NETWORKS = tuple(ipaddress.IPv4Network(cidr) for cidr in
                      ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8', '169.254.0.0/16'))
+
+
+async def read_kiosk_json(response):
+    """Read a complete kiosk response within the signaling payload limit."""
+    if response.content_length is not None and response.content_length > MAX_KIOSK_JSON:
+        raise ValueError('Kiosk response too large')
+    body = bytearray()
+    while chunk := await response.content.read(MAX_KIOSK_JSON + 1 - len(body)):
+        body.extend(chunk)
+        if len(body) > MAX_KIOSK_JSON:
+            raise ValueError('Kiosk response too large')
+    return json.loads(body)
 
 
 class AudioBudget:
@@ -216,6 +229,10 @@ class Bridge:
         try:
             await asyncio.sleep(seconds)
             if self.call is c:
+                if c.state == 'calling':
+                    self.last_reason = 'No answer'
+                elif c.state == 'connecting':
+                    self.last_reason = 'Unable to connect audio'
                 await self.end(notify_peer=True, action=action, expected=c)
         except asyncio.CancelledError:
             pass
@@ -291,10 +308,7 @@ class Bridge:
                 json=payload, headers={'Authorization': 'Bearer ' + signed}, allow_redirects=False, ssl=False if self.tls else True) as response:
                 if response.status != 200:
                     raise ValueError('Kiosk refused the call')
-                raw = await response.content.read(16385)
-                if len(raw) > 16384:
-                    raise ValueError('Kiosk response too large')
-                data = json.loads(raw)
+                data = await read_kiosk_json(response)
                 status = data.get('status') if isinstance(data, dict) else None
                 if status not in {'ringing', 'auto'}:
                     raise ValueError(f'Kiosk could not ring: {status or "unknown"}')
@@ -383,8 +397,9 @@ class Bridge:
         c.timer.cancel()
         c.timer = asyncio.create_task(self._expire(c, 600, 'hangup'))
         self._publish_state()
-        await ws.send_json({'type': 'talk', 'on': False})
+        connection_lost = False
         try:
+            await ws.send_json({'type': 'talk', 'on': False})
             async for msg in ws:
                 if self.call is not c:
                     break
@@ -396,10 +411,15 @@ class Bridge:
                 elif msg.type == WSMsgType.TEXT and '"end"' in msg.data:
                     break
                 elif msg.type == WSMsgType.ERROR:
+                    connection_lost = True
                     break
+        except (ClientError, OSError):
+            connection_lost = True
         finally:
             if self.call is c:
-                await self.end(notify_peer=False, expected=c)
+                if connection_lost:
+                    self.last_reason = 'Audio connection lost'
+                await self.end(notify_peer=connection_lost, expected=c)
 
     async def send_pcm(self, owner, data, segment=0):
         c = self.call
