@@ -56,7 +56,8 @@ class Call:
 
 
 class Bridge:
-    def __init__(self, key, local_ip, port, virtual_id, display_name, publish, notify, management_url=None, call_ended=None, tls=False, ssl_context=None):
+    def __init__(self, key, local_ip, port, virtual_id, display_name, publish, notify, management_url=None,
+                 call_ended=None, tls=False, ssl_context=None, do_not_disturb=None):
         self.key = key
         self.tls = tls
         self.ssl_context = ssl_context
@@ -68,6 +69,7 @@ class Bridge:
         self.publish = publish
         self.notify = notify
         self.call_ended = call_ended
+        self.do_not_disturb = do_not_disturb or (lambda: False)
         self.management_url = management_url
         self.verifier = TokenVerifier(key)
         self.call = None
@@ -158,7 +160,7 @@ class Bridge:
             raise web.HTTPForbidden()
         return web.json_response({'id': self.virtual_id, 'name': self.display_name, 'version': 'bridge-0.5',
                                   'enabled': True, 'endpoint': {'port': self.intercom_port, 'tls': self.tls},
-                                  'key': fingerprint(self.key), 'dnd': False, 'video': False})
+                                  'key': fingerprint(self.key), 'dnd': self.do_not_disturb(), 'video': False})
 
     async def incoming(self, request):
         if self.tls and not request.secure:
@@ -184,6 +186,8 @@ class Bridge:
         if not self.verifier.verify(self._bearer(request), call_id, sender):
             raise web.HTTPForbidden()
         async with self.lock:
+            if self.do_not_disturb():
+                return web.json_response({'status': 'dnd'})
             if self.call:
                 return web.json_response({'status': 'busy'})
             self.last_reason = ''

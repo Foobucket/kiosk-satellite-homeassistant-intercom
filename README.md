@@ -56,6 +56,10 @@ Keep the Companion app open to the intercom view and your phone unlocked while y
 
 From a kiosk's device menu, select the virtual phone to open its overview. You can use the device menu there to return to a discovered kiosk or open the Phone Intercom dashboard.
 
+### Do not disturb
+
+Open the phone's device in **Settings → Devices & services** and turn on **Do not disturb** to block new incoming calls and their notifications. You can still call a kiosk, and a call that is already ringing or connected continues. Each phone remembers its setting when Home Assistant restarts. To schedule quiet hours, use the switch in a Home Assistant automation.
+
 ### Incoming-call notifications
 
 In **Settings → Devices & services**, open a phone's integration and its device to change its configuration entities. **Notification channel** selects an Android Companion app notification channel; leave it empty for the default. **Notification vibration pattern** accepts comma-separated durations in milliseconds, alternating off and on (for example, `0, 500, 200, 500`). Leave it empty to use the channel's existing setting. **Keep call notification until call ends** makes the notification persistent and keeps it visible when tapped; the integration sends a clear command when the call ends. Settings apply to subsequent calls and are independent for each phone.

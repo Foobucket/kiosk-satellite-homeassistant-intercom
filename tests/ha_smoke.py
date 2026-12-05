@@ -126,6 +126,8 @@ async def main():
         channel_id = setting_id('text', 'notification_channel')
         vibration_id = setting_id('text', 'notification_vibration')
         persistent_id = setting_id('switch', 'notification_persistent')
+        dnd_id = setting_id('switch', 'do_not_disturb')
+        assert dnd_id and hass.states.get(dnd_id).state == 'off'
         assert channel_id and vibration_id and persistent_id
         await hass.services.async_call('text', 'set_value', {'entity_id': channel_id, 'value': 'Intercom'}, blocking=True)
         await hass.services.async_call('text', 'set_value', {'entity_id': vibration_id, 'value': '0, 500'}, blocking=True)
@@ -251,6 +253,9 @@ async def main():
                     async with session.ws_connect(f'http://127.0.0.1:{bridge_port}/api/intercom/audio/call1',params={'token':t()}) as kiosk:
                         await kiosk.receive_json()
                         await next_matching(phone,lambda x:x.get('event',{}).get('state')=='in_call')
+                        await hass.services.async_call('switch', 'turn_on', {'entity_id': dnd_id}, blocking=True)
+                        async with session.get(f'http://127.0.0.1:{bridge_port}/api/intercom/identity') as identity:
+                            assert (await identity.json())['dnd'] is True
                         pcm=b'\x00\x01\x02\x03'
                         await kiosk.send_bytes(pcm)
                         msg=await next_matching(phone,lambda x:x.get('event',{}).get('type')=='audio')
@@ -319,6 +324,7 @@ async def main():
             assert hass.states.get(channel_id).state == 'Intercom'
             assert hass.states.get(vibration_id).state == '0, 500'
             assert hass.states.get(persistent_id).state == 'on'
+            assert hass.states.get(dnd_id).state == 'on'
             assert (await dashboard.async_load(False))['views'][0]['title'] == 'User edited'
             # Reconfigure the network through Home Assistant without replacing the entry.
             async with ClientSession(headers={'Authorization': 'Bearer '+access}) as admin:

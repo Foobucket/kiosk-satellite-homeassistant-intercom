@@ -21,7 +21,12 @@ def token(call, sender=KIOSK, key=KEY):
 
 
 @pytest.fixture
-async def setup_peer():
+def phone_options():
+    return {}
+
+
+@pytest.fixture
+async def setup_peer(phone_options):
     signals, events, notifications = [], [], []
     verifier = TokenVerifier(KEY)
     async def signal(request):
@@ -37,7 +42,8 @@ async def setup_peer():
     port = site._server.sockets[0].getsockname()[1]
     async def notify(c): notifications.append(c.call_id)
     bridge = Bridge(KEY, '127.0.0.1', 0, VIRTUAL, 'Phone',
-                    lambda event, owner: events.append((event, owner)), notify)
+                    lambda event, owner: events.append((event, owner)), notify,
+                    do_not_disturb=lambda: phone_options.get('dnd', False))
     await bridge.start()
     bridge_port = bridge.runner.sites.copy().pop()._server.sockets[0].getsockname()[1]
     client = ClientSession()
@@ -92,6 +98,32 @@ async def test_wrong_key_replay_busy_and_cancel(setup_peer):
                                headers={'Authorization':'Bearer '+token('call1')})
     assert cancel.status == 200 and bridge.call is None
     assert (await invite(client, base, port, tok=first)).status == 403
+
+
+async def test_do_not_disturb_advertises_and_silences_new_calls(setup_peer, phone_options):
+    bridge, base, port, _, events, notifications, client = setup_peer
+    identity_url = base + '/api/intercom/identity'
+    assert (await (await client.get(identity_url)).json())['dnd'] is False
+
+    phone_options['dnd'] = True
+    assert (await (await client.get(identity_url)).json())['dnd'] is True
+    assert (await invite(client, base, port, key='wrong')).status == 403
+    refused = await invite(client, base, port)
+    assert refused.status == 200 and await refused.json() == {'status': 'dnd'}
+    await asyncio.sleep(0)
+    assert bridge.call is None
+    assert events == [] and notifications == []
+
+    phone_options['dnd'] = False
+    assert (await (await client.get(identity_url)).json())['dnd'] is False
+    ringing = await invite(client, base, port, call='next-call')
+    assert (await ringing.json())['status'] == 'ringing'
+    phone_options['dnd'] = True
+    await bridge.answer(object())
+    refused = await invite(client, base, port, call='another-call')
+    assert (await refused.json())['status'] == 'dnd'
+    assert bridge.call.call_id == 'next-call' and bridge.call.state == 'connecting'
+    assert notifications == ['next-call']
 
 
 async def test_decline_and_invalid_audio(setup_peer):
