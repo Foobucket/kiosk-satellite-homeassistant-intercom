@@ -13,9 +13,15 @@ class KioskPhoneIntercomCard extends HTMLElement {
     this._nextPlay = 0; this._sourcePos = 0; this._talkEpoch = 0;
     this._metrics = {rtt: null, micDrops: 0, playbackRestarts: 0, playbackDrops: 0}; this._lastMetricUpdate = 0;
     this._mode = 'ptt'; this._talking = false; this._talkReady = false; this._talkQueue = Promise.resolve(); this._callId = '';
-    this._inviteStatus = '';
+    this._inviteStatus = ''; this._kind = 'call'; this._callerId = ''; this._replying = false;
+    this._pendingPlayback = []; this._startingPlayback = false;
     this._onBlur = () => { if (this._mode === 'ptt') this._setTalking(false); };
-    this._onVisibility = () => { if (document.hidden && this._audio) this._hangup(); };
+    this._onVisibility = () => {
+      if (!document.hidden && this._state === 'listening') this._audio?.ctx?.resume?.();
+      // Hiding a conversation hangs up. An announcement keeps its socket so
+      // locking the phone does not stop Announce to all for every kiosk.
+      if (document.hidden && this._audio && this._state !== 'listening') this._hangup();
+    };
     this._render();
   }
   setConfig(config) { this._entryId = config.entry_id; }
@@ -45,15 +51,20 @@ class KioskPhoneIntercomCard extends HTMLElement {
     if (e.type === 'audio') { this._play(e.pcm); return; }
     if (e.type === 'state') {
       const previous = this._state, previousCaller = this._caller, previousCall = this._callId;
-      const previousInviteStatus = this._inviteStatus;
+      const previousInviteStatus = this._inviteStatus, previousKind = this._kind;
       this._state = e.state; this._caller = e.caller; this._callId = e.call_id || '';
       this._inviteStatus = e.invite_status || '';
+      this._kind = e.kind || 'call'; this._callerId = e.caller_id || '';
       this._kiosks = Array.isArray(e.kiosks) ? e.kiosks : []; this._reason = e.reason || '';
-      if (e.state === 'idle' && previous !== 'idle') this._closeAudio();
+      // Reply replaces the announcement with an outgoing call. The idle
+      // event in between must not drop the microphone just acquired.
+      if (e.state === 'idle' && previous !== 'idle' && !this._replying) this._closeAudio();
       if (e.state === 'in_call' && previous !== 'in_call' && this._mode === 'handsfree') this._setTalking(true);
       // Discovery refreshes must never replace a held push-to-talk button.
       if (e.state === 'idle' || previous !== e.state || previousCaller !== e.caller ||
-          previousCall !== this._callId || previousInviteStatus !== this._inviteStatus) this._render();
+          previousCall !== this._callId || previousInviteStatus !== this._inviteStatus ||
+          previousKind !== this._kind) this._render();
+      if (this._state === 'listening') this._ensurePlayback();
     }
   }
   _render() {
@@ -85,14 +96,17 @@ class KioskPhoneIntercomCard extends HTMLElement {
       status.textContent = `${this._caller || 'Kiosk'} is ringing. Answer on the kiosk. On a supported Echo Dot, press the Action button.`;
     } else if (this._state === 'calling' && this._inviteStatus === 'auto') {
       status.textContent = `${this._caller || 'Kiosk'} will answer automatically after its countdown.`;
+    } else if (this._state === 'listening') {
+      status.textContent = `${this._caller || 'Kiosk'} is announcing.`;
     }
-    if (this._state === 'ringing' || this._state === 'in_call') {
+    if (this._state === 'ringing' || this._state === 'in_call' || this._state === 'listening') {
       card.classList.add('call-focus');
       const heading = box.querySelector('h2');
       const hero = document.createElement('div'); hero.className = 'call-hero';
-      const icon = document.createElement('ha-icon'); icon.setAttribute('icon', this._state === 'ringing' ? 'mdi:phone-incoming' : 'mdi:phone');
+      const icon = document.createElement('ha-icon'); icon.setAttribute('icon', this._state === 'listening' ? 'mdi:bullhorn' : this._state === 'ringing' ? 'mdi:phone-incoming' : 'mdi:phone');
       const iconWrap = document.createElement('div'); iconWrap.className = 'call-icon'; iconWrap.append(icon);
-      const label = document.createElement('div'); label.className = 'call-label'; label.textContent = this._state === 'ringing' ? 'Incoming call' : 'Connected';
+      const label = document.createElement('div'); label.className = 'call-label';
+      label.textContent = this._state === 'listening' ? 'Announcement' : this._state === 'ringing' ? 'Incoming call' : 'Connected';
       const caller = document.createElement('h2'); caller.textContent = this._caller || 'Kiosk';
       hero.append(iconWrap, label, caller, status);
       heading.replaceWith(hero);
@@ -113,6 +127,13 @@ class KioskPhoneIntercomCard extends HTMLElement {
       box.insertBefore(roster, card.querySelector('.error'));
     }
     if (this._state === 'ringing') { add('Answer', () => this._answer()); add('Decline', () => this._act('decline'), 'end'); }
+    if (this._state === 'listening') {
+      const note = document.createElement('p'); note.className = 'call-reminder';
+      note.textContent = 'You can hear the kiosk. Your microphone stays off.';
+      buttons.append(note);
+      add('Dismiss', () => this._hangup(), 'end');
+      add('Reply', () => this._reply());
+    }
     if (this._state === 'in_call') {
       add(this._mode === 'ptt' ? 'Switch to hands-free' : 'Switch to push-to-talk', () => {
         this._setTalking(false);
@@ -182,6 +203,37 @@ class KioskPhoneIntercomCard extends HTMLElement {
     try { await this._hass.callWS({type:'kiosk_phone_intercom/action', ...this._target(), action, call_id:callId}); }
     catch(e) { this._error = e.message || String(e); }
     finally { this._busy = false; this._render(); }
+  }
+  async _reply() {
+    const callId = this._callId;
+    this._replying = true;
+    this._busy = true; this._error = ''; this._render();
+    try {
+      await this._prepareAudio('listening', callId);
+      await this._hass.callWS({type:'kiosk_phone_intercom/action', ...this._target(), action:'reply', call_id:callId});
+    } catch(e) { this._error = e.message || String(e); this._closeAudio(); }
+    finally { this._replying = false; this._busy = false; this._render(); }
+  }
+  async _ensurePlayback() {
+    if (this._state !== 'listening' || this._audio?.ctx || this._startingPlayback) return;
+    this._startingPlayback = true;
+    try {
+      if (!window.isSecureContext || typeof AudioContext !== 'function') {
+        throw new Error('Announcement audio requires a secure HTTPS connection.');
+      }
+      const ctx = new AudioContext();
+      await ctx.resume();
+      if (this._state !== 'listening' || this._audio?.ctx) { ctx.close(); return; }
+      this._audio = {ctx, stream:{getTracks() { return []; }}};
+      this._nextPlay = 0;
+      const pending = this._pendingPlayback;
+      this._pendingPlayback = [];
+      for (const frame of pending) this._play(frame);
+    } catch(e) {
+      this._error = e.message || String(e);
+      const error = this.shadowRoot?.querySelector('.error');
+      if (error) error.textContent = this._error;
+    } finally { this._startingPlayback = false; }
   }
   async _answer() {
     const callId = this._callId;
@@ -279,7 +331,13 @@ class KioskPhoneIntercomCard extends HTMLElement {
     node.textContent = `Audio acknowledgement: ${rtt}. Microphone chunks dropped: ${m.micDrops}. Playback restarts: ${m.playbackRestarts}; chunks dropped: ${m.playbackDrops}. Restarts can include normal pauses.`;
   }
   _play(encoded) {
-    const ctx = this._audio?.ctx; if (!ctx || this._state !== 'in_call') return;
+    if (this._state === 'listening' && !this._audio?.ctx) {
+      if (this._pendingPlayback.length < 8) this._pendingPlayback.push(encoded);
+      this._ensurePlayback();
+      return;
+    }
+    const ctx = this._audio?.ctx;
+    if (!ctx || (this._state !== 'in_call' && this._state !== 'listening')) return;
     try {
       const binary = atob(encoded); const n = Math.floor(binary.length/2);
       if (!n || n > 4096) return;
@@ -305,7 +363,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
   _closeAudio() {
     this._setTalking(false);
     this._audioGeneration++;
-    this._audioQueue.length = 0; this._inflight = 0; this._talkQueue = Promise.resolve();
+    this._audioQueue.length = 0; this._pendingPlayback = []; this._inflight = 0; this._talkQueue = Promise.resolve();
     const a = this._audio; this._audio = null; this._nextPlay = 0;
     if (!a) return;
     if (a.processor) { a.processor.onaudioprocess = null; a.processor.disconnect(); }

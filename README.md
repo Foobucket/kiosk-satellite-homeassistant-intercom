@@ -62,7 +62,13 @@ From a kiosk's device menu, select the virtual phone to open its overview. You c
 
 ### Do not disturb
 
-Open the phone's device in **Settings → Devices & services** and turn on **Do not disturb** to block new incoming calls and their notifications. You can still call a kiosk, and a call that is already ringing or connected continues. Each phone remembers its setting when Home Assistant restarts. To schedule quiet hours, use the switch in a Home Assistant automation.
+Open the phone's device in **Settings → Devices & services** and turn on **Do not disturb** to block new incoming calls and their notifications. You can still call a kiosk, and a call that is already ringing or connected continues. Each phone remembers its setting when Home Assistant restarts. To schedule quiet hours, use the switch in a Home Assistant automation. An announcement that is already playing continues, the same way a connected call does.
+
+### Announcements
+
+**Announce to all** on a kiosk includes this phone when the phone is idle and not on Do not disturb. The phone plays the audio and shows who is speaking. **Dismiss** leaves the announcement. **Reply** calls that kiosk back as a normal call. Nothing said on the phone is sent into the announcement.
+
+A phone that is already in a call or listening to an announcement answers Busy, so the kiosk skips it and keeps talking to everyone else. Do not disturb answers Do not disturb. The phone tells the kiosk it is done on the audio connection. It does not send the call hang-up that would stop the announcement for the other kiosks.
 
 ### Incoming-call notifications
 

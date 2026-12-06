@@ -23,7 +23,7 @@ from .mdns import Announcer, announcement
 from .network import async_available_networks
 from .tls import server_context
 from .notifications import mobile_notify_target
-from .notification_settings import notification_data
+from .notification_settings import notification_data, notification_text
 
 _LOGGER = logging.getLogger(__name__)
 MANAGEMENT_PATH = 'kiosk-phone-intercom-manage'
@@ -128,8 +128,9 @@ async def async_setup_entry(hass, entry):
         async with notification_lock:
             if bridge.call is not call:
                 return
+            title, message = notification_text(call)
             await hass.services.async_call('notify', notification_service(), {
-                'title': 'Intercom call', 'message': f'{call.name} is calling',
+                'title': title, 'message': message,
                 'data': notification_data(entry, call),
             }, blocking=True)
 
@@ -171,7 +172,8 @@ async def async_setup_entry(hass, entry):
 
     def on_notification(event):
         c = bridge.call
-        if (c and c.state == 'ringing' and event.data.get('action') == c.action
+        listening = c and c.kind == 'broadcast' and c.state == 'listening'
+        if (c and (c.state == 'ringing' or listening) and event.data.get('action') == c.action
             and event.context.user_id == d['user_id']):
             hass.async_create_task(bridge.end(notify_peer=True, expected=c))
 
@@ -273,6 +275,12 @@ async def ws_action(hass, connection, msg):
         action = msg['action']
         if action == 'answer':
             await active['bridge'].answer(connection, call_id=msg.get('call_id'))
+        elif action == 'reply':
+            subscribers = active['subscribers']
+            subscription = subscribers.get(connection)
+            await active['bridge'].reply(
+                connection, call_id=msg.get('call_id'),
+                still_subscribed=lambda: subscribers.get(connection) is subscription)
         elif action in ('decline', 'hangup'):
             await active['bridge'].end(owner=connection, call_id=msg.get('call_id'))
         else:
