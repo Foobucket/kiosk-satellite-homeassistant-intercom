@@ -380,6 +380,48 @@ async def test_announcement_audio_drop_releases_the_phone(setup_peer, monkeypatc
     assert (await response.json())['status'] == 'ringing'
 
 
+async def test_announcement_can_be_saved_instead_of_played_live(setup_peer):
+    bridge, base, port, _, events, _, client = setup_peer
+    bridge.play_announcements_live = lambda: False
+    await invite(client, base, port, call='announce-1', kind='broadcast')
+    assert bridge.snapshot()['live'] is False
+    pcm = b'\x01\x00\xff\x7f'
+    async with client.ws_connect(base.replace('http:', 'ws:') + '/api/intercom/audio/announce-1',
+                                  params={'token': token('announce-1')}) as ws:
+        await ws.receive_json()
+        await ws.send_bytes(pcm)
+        for _ in range(100):
+            if bridge.call and bridge.call.recorded:
+                break
+            await asyncio.sleep(.001)
+        await ws.send_json({'type': 'end'})
+        await asyncio.wait_for(ws.receive(), 2)
+    assert not [event for event, _ in events if event.get('type') == 'audio']
+    saved = bridge.snapshot()['announcements']
+    assert len(saved) == 1 and saved[0]['name'] == 'Kitchen'
+    assert bridge.announcement_pcm(saved[0]['id']) == pcm
+    bridge.set_transcript(saved[0]['id'], 'Dinner is ready')
+    assert bridge.snapshot()['announcements'][0]['text'] == 'Dinner is ready'
+
+
+async def test_live_announcement_is_kept_for_replay(setup_peer):
+    bridge, base, port, _, events, _, client = setup_peer
+    await invite(client, base, port, call='announce-1', kind='broadcast')
+    pcm = b'\x01\x00\xff\x7f'
+    async with client.ws_connect(base.replace('http:', 'ws:') + '/api/intercom/audio/announce-1',
+                                  params={'token': token('announce-1')}) as ws:
+        await ws.receive_json()
+        await ws.send_bytes(pcm)
+        for _ in range(100):
+            if any(event.get('type') == 'audio' for event, _ in events):
+                break
+            await asyncio.sleep(.001)
+        await ws.send_json({'type': 'end'})
+        await asyncio.wait_for(ws.receive(), 2)
+    assert any(event.get('type') == 'audio' for event, _ in events)
+    assert bridge.announcement_pcm(bridge.snapshot()['announcements'][0]['id']) == pcm
+
+
 async def test_reply_is_only_for_an_announcement(setup_peer):
     bridge, base, port, signals, _, _, client = setup_peer
     await invite(client, base, port)

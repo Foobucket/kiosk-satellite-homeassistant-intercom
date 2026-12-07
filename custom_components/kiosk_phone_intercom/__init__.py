@@ -1,6 +1,7 @@
 """Experimental kiosk intercom bridge for one authorized HA user."""
 from contextlib import suppress
 import asyncio
+import base64
 import ipaddress
 import logging
 from pathlib import Path
@@ -16,14 +17,15 @@ from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 
 from .bridge import Bridge, LAN_NETWORKS
-from .const import DO_NOT_DISTURB, DOMAIN, NAME
+from .const import DO_NOT_DISTURB, DOMAIN, NAME, PLAY_ANNOUNCEMENTS_LIVE, STT_ENTITY, TRANSCRIBE_ANNOUNCEMENTS
 from .dashboard import ensure_dashboard, remove_dashboard_view
 from .discovery import IdentityCoordinator, KioskDiscovery, safe_admin_origin
 from .mdns import Announcer, announcement
 from .network import async_available_networks
 from .tls import server_context
 from .notifications import mobile_notify_target
-from .notification_settings import notification_data, notification_text
+from .notification_settings import notification_data, notification_text, saved_announcement_notification
+from .transcript import transcribe_pcm
 
 _LOGGER = logging.getLogger(__name__)
 MANAGEMENT_PATH = 'kiosk-phone-intercom-manage'
@@ -37,7 +39,7 @@ async def async_setup(hass, config):
         StaticPathConfig('/kiosk_phone_intercom/management.css', str(Path(__file__).parent / 'frontend' / 'management.css'), False),
         StaticPathConfig('/kiosk_phone_intercom/icon.png', str(Path(__file__).parent / 'brand' / 'icon.png'), False),
     ])
-    for handler in (ws_subscribe, ws_action, ws_audio, ws_talk, ws_call, ws_management):
+    for handler in (ws_subscribe, ws_action, ws_audio, ws_talk, ws_call, ws_announcement, ws_management):
         websocket_api.async_register_command(hass, handler)
     data = hass.data.setdefault(DOMAIN, {})
     data['management_panel_available'] = False
@@ -125,6 +127,8 @@ async def async_setup_entry(hass, entry):
         return d['notify_service']  # Existing configurations retain their original action.
 
     async def notify(call):
+        if getattr(call, 'kind', 'call') == 'broadcast' and not bridge.play_announcements_live():
+            return
         async with notification_lock:
             if bridge.call is not call:
                 return
@@ -132,6 +136,24 @@ async def async_setup_entry(hass, entry):
             await hass.services.async_call('notify', notification_service(), {
                 'title': title, 'message': message,
                 'data': notification_data(entry, call),
+            }, blocking=True)
+
+    async def on_saved(saved):
+        text = ''
+        entity_id = entry.data.get(STT_ENTITY) or ''
+        if entity_id and entry.options.get(TRANSCRIBE_ANNOUNCEMENTS, False):
+            try:
+                text = await transcribe_pcm(hass, entity_id, saved.pcm)
+            except Exception:
+                _LOGGER.exception('Could not transcribe an announcement')
+            if text:
+                bridge.set_transcript(saved.announcement_id, text)
+        if bridge.play_announcements_live() and not text:
+            return
+        title, message, data = saved_announcement_notification(entry, saved.name, saved.announcement_id, text)
+        async with notification_lock:
+            await hass.services.async_call('notify', notification_service(), {
+                'title': title, 'message': message, 'data': data,
             }, blocking=True)
 
     async def clear_notification(call):
@@ -146,7 +168,9 @@ async def async_setup_entry(hass, entry):
     bridge = Bridge(d['key'], local_ip, d['port'], virtual_id,
                     d['display_name'], publish, notify, management_url=lambda: management_target(hass, entry, local_ip),
                     call_ended=clear_notification, tls=tls, ssl_context=context,
-                    do_not_disturb=lambda: entry.options.get(DO_NOT_DISTURB, False))
+                    do_not_disturb=lambda: entry.options.get(DO_NOT_DISTURB, False),
+                    play_announcements_live=lambda: entry.options.get(PLAY_ANNOUNCEMENTS_LIVE, True),
+                    on_announcement=on_saved)
     try:
         await bridge.start()
         packet = announcement(virtual_id, d['display_name'], local_ip, d['port'])
@@ -337,6 +361,22 @@ async def ws_call(hass, connection, msg):
         connection.send_error(msg['id'], 'call_error', str(exc))
         return
     connection.send_result(msg['id'])
+
+
+@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/announcement',
+                                  probatio.Required('announcement_id'): str,
+                                  probatio.Optional('entry_id'): str,
+                                  probatio.Optional('dashboard_path'): str})
+@websocket_api.async_response
+async def ws_announcement(hass, connection, msg):
+    active = get_active(hass, connection, msg)
+    if not active:
+        return
+    pcm = active['bridge'].announcement_pcm(msg['announcement_id'])
+    if pcm is None:
+        connection.send_error(msg['id'], 'not_found', 'That announcement is no longer saved')
+        return
+    connection.send_result(msg['id'], {'pcm': base64.b64encode(pcm).decode()})
 
 
 @websocket_api.websocket_command({'type': 'kiosk_phone_intercom/management', probatio.Optional('entry_id'): str})

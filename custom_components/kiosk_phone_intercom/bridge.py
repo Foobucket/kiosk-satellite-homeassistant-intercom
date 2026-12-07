@@ -15,6 +15,8 @@ from .auth import TokenVerifier, fingerprint, issue
 _LOGGER = logging.getLogger(__name__)
 MAX_PCM = 8192
 MAX_KIOSK_JSON = 16384
+MAX_ANNOUNCEMENT_PCM = 16000 * 2 * 120
+MAX_SAVED_ANNOUNCEMENTS = 5
 LAN_NETWORKS = tuple(ipaddress.IPv4Network(cidr) for cidr in
                      ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8', '169.254.0.0/16'))
 
@@ -70,11 +72,26 @@ class Call:
     # `call` is a two-way conversation. `broadcast` is Announce to all:
     # the kiosk sends audio and this phone only listens.
     kind: str = 'call'
+    recorded: bytearray = field(default_factory=bytearray)
+
+
+@dataclass
+class SavedAnnouncement:
+    announcement_id: str
+    caller_id: str
+    name: str
+    pcm: bytes
+    text: str = ''
+
+    @property
+    def seconds(self):
+        return max(1, (len(self.pcm) + 31999) // 32000)
 
 
 class Bridge:
     def __init__(self, key, local_ip, port, virtual_id, display_name, publish, notify, management_url=None,
-                 call_ended=None, tls=False, ssl_context=None, do_not_disturb=None):
+                 call_ended=None, tls=False, ssl_context=None, do_not_disturb=None,
+                 play_announcements_live=None, on_announcement=None):
         self.key = key
         self.tls = tls
         self.ssl_context = ssl_context
@@ -87,6 +104,9 @@ class Bridge:
         self.notify = notify
         self.call_ended = call_ended
         self.do_not_disturb = do_not_disturb or (lambda: False)
+        self.play_announcements_live = play_announcements_live or (lambda: True)
+        self.on_announcement = on_announcement
+        self.saved_announcements = []
         self.management_url = management_url
         self.verifier = TokenVerifier(key)
         self.call = None
@@ -104,8 +124,13 @@ class Bridge:
             state["kind"] = c.kind
             if c.kind == "broadcast":
                 state["caller_id"] = c.caller_id
+                state["live"] = bool(self.play_announcements_live())
         if c and c.state == "calling" and c.invite_status:
             state["invite_status"] = c.invite_status
+        state["announcements"] = [
+            {"id": item.announcement_id, "name": item.name, "seconds": item.seconds, "text": item.text}
+            for item in self.saved_announcements
+        ]
         return state
 
     def _publish_state(self):
@@ -404,8 +429,12 @@ class Bridge:
                     await c.socket.send_json({'type': 'end'})
                 except (ClientError, OSError, ConnectionError, RuntimeError):
                     _LOGGER.debug('Could not tell the announcing kiosk this phone left')
+            self._keep_announcement(c)
             if c.socket is not None:
-                await c.socket.close()
+                try:
+                    await c.socket.close()
+                except (ClientError, OSError, ConnectionError, RuntimeError):
+                    _LOGGER.debug('Announcement audio socket was already closed')
             return
         if notify_peer:
             await self._send_signal(c, action or ('cancel' if c.outgoing and c.state == 'calling' else
@@ -447,7 +476,10 @@ class Bridge:
                     if not c.incoming_budget.allow(len(msg.data)):
                         _LOGGER.warning('Kiosk exceeded audio rate limit')
                         break
-                    self.publish({'type': 'audio', 'pcm': base64.b64encode(msg.data).decode()}, c.owner)
+                    if c.kind == 'broadcast':
+                        self._record_announcement(c, msg.data)
+                    if c.kind != 'broadcast' or self.play_announcements_live():
+                        self.publish({'type': 'audio', 'pcm': base64.b64encode(msg.data).decode()}, c.owner)
                 elif msg.type == WSMsgType.TEXT and '"end"' in msg.data:
                     break
                 elif msg.type == WSMsgType.ERROR:
@@ -466,6 +498,43 @@ class Bridge:
                     if connection_lost:
                         self.last_reason = 'Audio connection lost'
                     await self.end(notify_peer=connection_lost, expected=c)
+
+    def _record_announcement(self, call, pcm):
+        room = MAX_ANNOUNCEMENT_PCM - len(call.recorded)
+        if room > 0:
+            call.recorded.extend(pcm[:room])
+
+    def _keep_announcement(self, call):
+        if not call.recorded:
+            return None
+        saved = SavedAnnouncement(secrets.token_urlsafe(9), call.caller_id, call.name, bytes(call.recorded))
+        self.saved_announcements.append(saved)
+        while len(self.saved_announcements) > MAX_SAVED_ANNOUNCEMENTS:
+            self.saved_announcements.pop(0)
+        self._publish_state()
+        if self.on_announcement:
+            asyncio.create_task(self._deliver_announcement(saved))
+        return saved
+
+    async def _deliver_announcement(self, saved):
+        try:
+            await self.on_announcement(saved)
+        except Exception:
+            _LOGGER.exception('Failed to deliver a saved announcement')
+
+    def announcement_pcm(self, announcement_id):
+        for item in self.saved_announcements:
+            if item.announcement_id == announcement_id:
+                return item.pcm
+        return None
+
+    def set_transcript(self, announcement_id, text):
+        for item in self.saved_announcements:
+            if item.announcement_id == announcement_id:
+                item.text = text
+                self._publish_state()
+                return item
+        return None
 
     async def reply(self, owner, call_id=None, *, still_subscribed=None):
         """Leave an announcement and call the kiosk that sent it."""

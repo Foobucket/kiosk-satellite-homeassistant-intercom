@@ -178,6 +178,18 @@ const { JSDOM } = require('jsdom');
   assert.equal(messages.at(-1).call_id, 'announcement-2');
   assert.ok(card._audio, 'the callback keeps the microphone opened for the outgoing call');
   assert.match(card.shadowRoot.textContent, /Calling Kitchen/);
+  hass.callWS = async message => {
+    assert.equal(message.type, 'kiosk_phone_intercom/announcement');
+    assert.equal(message.announcement_id, 'saved-1');
+    return {pcm: Buffer.from([1, 0, 255, 127]).toString('base64')};
+  };
+  onEvent({type:'state', state:'idle', caller:'', call_id:'', kiosks:[{id:'k1', name:'Kitchen', status:'ready'}], announcements:[{id:'saved-1', name:'Kitchen', seconds:1, text:'Dinner is ready'}]});
+  assert.match(card.shadowRoot.textContent, /Saved announcements/);
+  assert.match(card.shadowRoot.textContent, /Dinner is ready/);
+  const savedHeard = playbacks;
+  await card.shadowRoot.querySelector('.saved button').onclick();
+  assert.equal(playbacks, savedHeard + 1, 'playing a saved announcement plays its audio');
+  hass.callWS = previousCall;
   dom.window.close();
   console.log('Card simulation passed: roster, outgoing call, PTT hold/release/cancel/keyboard, hands-free, announcements and cleanup');
 })().catch(e=>{console.error(e);process.exitCode=1;});

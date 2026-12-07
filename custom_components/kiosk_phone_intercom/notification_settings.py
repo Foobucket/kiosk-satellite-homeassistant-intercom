@@ -19,10 +19,30 @@ def save_option(hass, entry, key, value):
 
 
 def notification_text(call):
-    """Title and message for a call or an Announce to all."""
+    """Title and message for a call or a live Announce to all."""
     if getattr(call, 'kind', 'call') == 'broadcast':
         return 'Intercom announcement', f'{call.name} is announcing'
     return 'Intercom call', f'{call.name} is calling'
+
+
+def saved_announcement_notification(entry, name, announcement_id, text=''):
+    """Notification for an announcement the phone kept instead of playing live."""
+    path = entry.data.get('dashboard_path', '/lovelace/intercom')
+    if text:
+        title, message = f'Announcement from {name}', text
+    else:
+        title, message = 'Intercom announcement', f'{name} made an announcement'
+    data = {
+        'tag': f'kiosk-phone-intercom-{entry.entry_id}-{announcement_id}',
+        'clickAction': path,
+        'actions': [{'action': 'URI', 'title': 'Open', 'uri': path}],
+    }
+    for setting, key in (('notification_channel', 'channel'), ('notification_vibration', 'vibrationPattern')):
+        if value := entry.options.get(setting, '').strip():
+            data[key] = value
+    if entry.options.get(STICKY, False):
+        data.update(persistent=True, sticky=True)
+    return title, message, data
 
 
 def notification_data(entry, call):
